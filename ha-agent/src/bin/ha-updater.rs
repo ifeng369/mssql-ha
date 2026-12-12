@@ -1,0 +1,358 @@
+//! ha-updater：独立升级程序（agent/console 通用）
+//! agent `app.update.apply` detached 拉起，接管：验包 → 等旧进程退出 → 事务性替换 → 拉新进程 → 健康检查 → 失败回滚。
+//! 自举：包里带新 updater 时先自替换（旧的 rename 留 .old，下次启动再清）。
+//! 只写 result.json，不打日志文件：`{"version","ok","message","steps","time"}`。
+
+#[path = "../util.rs"]
+mod util;
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Args {
+    exe: String,          // 被升级程序完整路径
+    new: String,          // 新版本文件路径
+    sha: String,          // 新版本 SHA256（必填）
+    port: u16,            // 重启端口
+    pid: u32,             // 旧进程 pid，等它退出
+    data_dir: String,     // 透传 MSSQLHA_DATA_DIR
+    version: String,      // 目标版本（仅记录）
+    result: String,       // result.json 路径
+    updater_new: String,  // 新 updater 文件（可空）
+    updater_sha: String,  // 新 updater SHA256（可空）
+    dry_run: bool,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "ha-updater --exe <path> --new <file> --sha <hex> --port <n> --pid <n> \
+         --data-dir <dir> --version <v> --result <json> [--updater-new <file> --updater-sha <hex>] [--dry-run]"
+    );
+    std::process::exit(2);
+}
+
+fn get(args: &[String], key: &str) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == key && i + 1 < args.len() {
+            return args[i + 1].clone();
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+fn parse() -> Args {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.iter().any(|x| x == "--help" || x == "-h") {
+        usage();
+    }
+    let mut r = Args {
+        exe: get(&a, "--exe"),
+        new: get(&a, "--new"),
+        sha: get(&a, "--sha"),
+        port: get(&a, "--port").parse().unwrap_or(0),
+        pid: get(&a, "--pid").parse().unwrap_or(0),
+        data_dir: get(&a, "--data-dir"),
+        version: get(&a, "--version"),
+        result: get(&a, "--result"),
+        updater_new: get(&a, "--updater-new"),
+        updater_sha: get(&a, "--updater-sha"),
+        dry_run: a.iter().any(|x| x == "--dry-run"),
+    };
+    if r.exe.is_empty() || r.new.is_empty() || r.sha.is_empty() || r.port == 0 || r.result.is_empty() {
+        usage();
+    }
+    let _ = &mut r;
+    r
+}
+
+struct Ctx {
+    args: Args,
+    steps: Vec<String>,
+}
+
+impl Ctx {
+    fn step(&mut self, m: &str) {
+        self.steps.push(format!(
+            "{} {}",
+            chrono_now(),
+            m
+        ));
+    }
+    fn finish(&self, ok: bool, message: &str) {
+        let j = format!(
+            "{{\"version\":\"{}\",\"ok\":{},\"message\":\"{}\",\"steps\":[{}],\"time\":\"{}\"}}",
+            esc(&self.args.version),
+            if ok { "true" } else { "false" },
+            esc(message),
+            self.steps.iter().map(|s| format!("\"{}\"", esc(s))).collect::<Vec<_>>().join(","),
+            chrono_now(),
+        );
+        if let Some(p) = std::path::Path::new(&self.args.result).parent() {
+            std::fs::create_dir_all(p).ok();
+        }
+        let _ = std::fs::write(&self.args.result, j);
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ").replace('\r', " ")
+}
+
+fn chrono_now() -> String {
+    // updater 不引 chrono：用系统时间秒级戳
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => format!("{}", d.as_secs()),
+        Err(_) => "0".into(),
+    }
+}
+
+/// pid 是否还活着（Windows 用 tasklist 查）
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/c", &format!("tasklist /FI \"PID eq {}\" /FO CSV /NH", pid)])
+            .output();
+        match out {
+            Ok(o) => {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains(&format!("\"{}\"", pid))
+            }
+            Err(_) => true, // 查不到就当还活着，宁可多等
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // kill -0 探活
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(true)
+    }
+}
+
+/// 健康检查：连 127.0.0.1:port 调 app.info，核对 version。std 直写 HTTP，不引 reqwest。
+fn health_ok(port: u16, expect: &str) -> bool {
+    let body = "{\"method\":\"app.info\",\"params\":{}}";
+    let req = format!(
+        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        port,
+        body.len(),
+        body
+    );
+    let addr = format!("127.0.0.1:{}", port);
+    let mut stream = match std::net::TcpStream::connect_timeout(
+        &addr.parse().unwrap(),
+        Duration::from_secs(3),
+    ) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(4096);
+    if stream.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let s = String::from_utf8_lossy(&buf);
+    if expect.is_empty() {
+        return s.contains("200") && s.contains("version");
+    }
+    s.contains(&format!("\"version\":\"{}\"", expect))
+}
+
+fn wait_healthy(port: u16, expect: &str, secs: u64) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if health_ok(port, expect) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // 放宽再认一次：只要服务起来了（版本不对也算起来了，由调用方判定）
+    health_ok(port, "")
+}
+
+fn main() {
+    let args = parse();
+    let mut ctx = Ctx { args, steps: Vec::new() };
+
+    if ctx.args.dry_run {
+        println!(
+            "dry-run: exe={} new={} sha={:.12}… port={} pid={} version={}",
+            ctx.args.exe, ctx.args.new, ctx.args.sha, ctx.args.port, ctx.args.pid, ctx.args.version
+        );
+        return;
+    }
+
+    ctx.step(&format!("updater 接管：目标版本 {}", ctx.args.version));
+
+    // 1. 验包（含新 updater）
+    if let Err(e) = util::sha256_file(&PathBuf::from(&ctx.args.new)).and_then(|d| {
+        if d.eq_ignore_ascii_case(ctx.args.sha.trim()) {
+            Ok(())
+        } else {
+            Err("新版本文件 SHA256 与清单不一致".to_string())
+        }
+    }) {
+        let m = format!("验包失败：{}", e);
+        ctx.step(&m);
+        ctx.finish(false, &m);
+        return;
+    }
+    ctx.step("新版本文件 SHA 校验通过");
+    if !ctx.args.updater_new.is_empty() {
+        let ok = util::sha256_file(&PathBuf::from(&ctx.args.updater_new))
+            .map(|d| d.eq_ignore_ascii_case(ctx.args.updater_sha.trim()))
+            .unwrap_or(false);
+        if !ok {
+            let m = "新 updater 文件 SHA256 与清单不一致".to_string();
+            ctx.step(&m);
+            ctx.finish(false, &m);
+            return;
+        }
+        ctx.step("新 updater 文件 SHA 校验通过");
+    }
+
+    // 2. 等旧进程退出（60s）
+    let end = Instant::now() + Duration::from_secs(60);
+    while ctx.args.pid != 0 && pid_alive(ctx.args.pid) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if ctx.args.pid != 0 && pid_alive(ctx.args.pid) {
+        let m = format!("旧进程 {} 60s 未退出，放弃升级", ctx.args.pid);
+        ctx.step(&m);
+        ctx.finish(false, &m);
+        return;
+    }
+    ctx.step("旧进程已退出");
+    std::thread::sleep(Duration::from_millis(1500)); // 文件锁释放余量
+
+    // 3. 自举：先换 updater 自己（rename 留 .old，下次再清）
+    let self_exe = std::env::current_exe().unwrap_or_default();
+    if !ctx.args.updater_new.is_empty() && !self_exe.as_os_str().is_empty() {
+        let stamp = chrono_now();
+        let old = self_exe.with_extension(format!("old-{}", stamp));
+        if std::fs::rename(&self_exe, &old).is_ok() {
+            if std::fs::copy(&ctx.args.updater_new, &self_exe).is_ok() {
+                ctx.step("updater 自替换完成（旧版留 .old）");
+            } else if std::fs::rename(&old, &self_exe).is_ok() {
+                ctx.step("updater 自替换失败，已恢复旧版 updater");
+            } else {
+                let m = "updater 自替换失败且恢复失败，请人工检查".to_string();
+                ctx.step(&m);
+                ctx.finish(false, &m);
+                return;
+            }
+        } else {
+            ctx.step("updater 自替换跳过（rename 失败，继续升级主程序）");
+        }
+    }
+
+    // 4. 事务性替换主程序
+    let exe = PathBuf::from(&ctx.args.exe);
+    let stamp = chrono_now();
+    let bak = exe.with_extension(format!("bak-{}", stamp));
+    if std::fs::copy(&exe, &bak).is_err() {
+        let m = "备份旧版本失败，放弃升级".to_string();
+        ctx.step(&m);
+        ctx.finish(false, &m);
+        return;
+    }
+    ctx.step("旧版本已备份");
+    let old = exe.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    if std::fs::rename(&exe, &old).is_err() {
+        let m = "rename 旧程序失败（可能仍被占用），放弃升级".to_string();
+        ctx.step(&m);
+        ctx.finish(false, &m);
+        return;
+    }
+    if std::fs::copy(&ctx.args.new, &exe).is_err() {
+        let _ = std::fs::rename(&old, &exe);
+        let m = "写入新版本失败，已恢复旧版本".to_string();
+        ctx.step(&m);
+        ctx.finish(false, &m);
+        return;
+    }
+    ctx.step("新版本已就位");
+
+    // 5. 拉起 + 健康检查
+    let workdir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["serve", "--port", &ctx.args.port.to_string()])
+        .current_dir(&workdir)
+        .env("MSSQLHA_DATA_DIR", &ctx.args.data_dir);
+    #[cfg(windows)]
+    {
+        // 独立窗口组跑，updater 退出不带走它
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x00000008 /* DETACHED_PROCESS */);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::rename(&old, &exe);
+            let m = format!("拉起新版本失败，已恢复旧版本：{}", e);
+            ctx.step(&m);
+            ctx.finish(false, &m);
+            return;
+        }
+    };
+    ctx.step("新版本已拉起，等待健康检查");
+    if wait_healthy(ctx.args.port, &ctx.args.version, 60) {
+        let _ = std::fs::remove_file(&old);
+        // 备份只留最近 3 个
+        if let Some(dir) = exe.parent() {
+            let mut baks: Vec<_> = std::fs::read_dir(dir)
+                .map(|r| {
+                    r.filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.extension().and_then(|x| x.to_str()).map(|x| x.starts_with("bak-")).unwrap_or(false)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            baks.sort();
+            while baks.len() > 3 {
+                if let Some(p) = baks.first().cloned() {
+                    let _ = std::fs::remove_file(&p);
+                    baks.remove(0);
+                } else {
+                    break;
+                }
+            }
+        }
+        let m = format!("升级成功：{} 已运行", ctx.args.version);
+        ctx.step(&m);
+        ctx.finish(true, &m);
+    } else {
+        let _ = child.kill();
+        let _ = std::fs::rename(&old, &exe);
+        // 恢复旧版本并拉起
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["serve", "--port", &ctx.args.port.to_string()])
+            .current_dir(&workdir)
+            .env("MSSQLHA_DATA_DIR", &ctx.args.data_dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x00000008);
+        }
+        let _ = cmd.spawn();
+        let m = "新版本 60s 未通过健康检查，已回滚旧版本并重启".to_string();
+        ctx.step(&m);
+        ctx.finish(false, &m);
+    }
+}

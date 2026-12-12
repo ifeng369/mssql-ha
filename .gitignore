@@ -1,0 +1,24 @@
+# Rust
+ha-agent/target/
+ha-agent/*.exe
+ha-agent/*.pdb
+# 下游构建产物（release 由 CI 生成，本地 target 不入库）
+**/target/
+
+# 前端
+ha-console/web/node_modules/
+ha-console/web/dist/
+ha-console/src-tauri/target/
+ha-console/src-tauri/WixTools/
+
+# 运行时数据（各节点本地状态，不入库）
+ha-agent/data/
+**/data/cluster.json
+**/data/plan.json
+**/data/*.log
+ha-agent/.sa-password.local
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+.DS_Store

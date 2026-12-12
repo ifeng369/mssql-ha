@@ -1,0 +1,83 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ha-console/web/package-lock.json
+
+      # 1) agent + updater（release）
+      - name: Build agent + updater
+        run: |
+          cargo build --release --bin ha-agent --bin ha-updater --manifest-path ha-agent/Cargo.toml
+          dir ha-agent/target/release/*.exe
+
+      # 2) console 前端 + NSIS 安装包
+      - name: Build console web
+        run: |
+          npm ci
+          npm run build --workspace=ha-console/web 2>$null || (cd ha-console/web; npm ci; npm run build)
+      - uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: ha-console
+          tagName: ${{ github.ref_name }}
+          releaseName: "MssqlHA ${{ github.ref_name }}"
+          releaseBody: "见仓库 CHANGELOG / Release 说明"
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis
+
+      # 3) 组装 latest.json（agent/updater/console 三节，sha256 就地计算）
+      - name: Compose latest.json
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $agent = "ha-agent/target/release/ha-agent.exe"
+          $updater = "ha-agent/target/release/ha-updater.exe"
+          $setup = Get-ChildItem "ha-console/src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "NSIS setup not found" }
+          $aHash = (Get-FileHash $agent -Algorithm SHA256).Hash.ToLower()
+          $uHash = (Get-FileHash $updater -Algorithm SHA256).Hash.ToLower()
+          $cHash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          $base = "https://github.com/ifeng369/mssql-ha/releases/download/${{ github.ref_name }}"
+          $latest = [ordered]@{
+            version = $ver
+            notes = "MssqlHA ${{ github.ref_name }}"
+            agent = [ordered]@{ file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; sha256 = $aHash }
+            updater = [ordered]@{ file = "ha-updater.exe"; url = "$base/ha-updater.exe"; sha256 = $uHash }
+            console = [ordered]@{ file = [IO.Path]::GetFileName($setup.FullName); url = "$base/$([IO.Path]::GetFileName($setup.FullName))"; sha256 = $cHash }
+          }
+          $latest | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 latest.json
+          Copy-Item $agent "ha-agent-windows-x64.exe"
+          Copy-Item $updater "ha-updater.exe"
+          Get-Content latest.json
+
+      # 4) 发布 Release（含 latest.json，给 agent latest/download 直链用）
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ha-agent-windows-x64.exe
+            ha-updater.exe
+            ha-console/src-tauri/target/release/bundle/nsis/*-setup.exe
+            latest.json

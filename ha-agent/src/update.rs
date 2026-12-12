@@ -1,0 +1,263 @@
+//! 自更新：latest.json 清单 → 比版本 → 下载验 SHA → 本机应用/控制台内网分发
+//! 流程参考 frpclient 自更新（check/download/install 三段），裁掉镜像加速，保留 SHA 校验与 PS 替换重启。
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use crate::util::{decode_b64, sha256_file};
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use crate::rpc::AppState;
+
+pub const LATEST_URL: &str =
+    "https://github.com/ifeng369/mssql-ha/releases/latest/download/latest.json";
+
+/// 更新进度（控制台轮询 app.update.status 看，事件走运行日志）
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UpdateProgress {
+    pub phase: String, // idle/downloading/applying/done/error
+    pub received: u64,
+    pub total: u64,
+    pub file: String,
+    pub error: String,
+}
+
+/// "v0.2.0"/"0.2.0" → 按点分段数值比较
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let (mut x, mut y) = (norm(a), norm(b));
+    let n = x.len().max(y.len()).max(1);
+    x.resize(n, 0);
+    y.resize(n, 0);
+    x.cmp(&y)
+}
+
+fn latest_version_of(v: &Value) -> String {
+    v.get("version")
+        .or_else(|| v.get("tag_name"))
+        .or_else(|| v.get("tag"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string()
+}
+
+async fn fetch_latest() -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(LATEST_URL)
+        .header("User-Agent", "MssqlHA-agent")
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+        .map_err(|e| format!("获取更新清单失败：{}", e))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("远端仓库还没有发布版本".into());
+    }
+    let resp = resp.error_for_status().map_err(|e| format!("更新清单请求失败：{}", e))?;
+    let body = resp.text().await.map_err(|e| format!("读取更新清单失败：{}", e))?;
+    serde_json::from_str(&body).map_err(|e| format!("更新清单格式错误：{}", e))
+}
+
+/// app.update.check：返回 {current, latest, hasUpdate, notes, agent, updater, console}
+pub async fn check_update() -> Result<Value, String> {
+    let v = fetch_latest().await?;
+    let latest = latest_version_of(&v);
+    if latest.is_empty() {
+        return Err("更新清单缺少版本号".into());
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let notes = v
+        .get("notes")
+        .or_else(|| v.get("body"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    Ok(json!({
+        "current": current,
+        "latest": latest,
+        "hasUpdate": compare_versions(&latest, current) == Ordering::Greater,
+        "notes": notes,
+        "agent": v.get("agent").cloned().unwrap_or(Value::Null),
+        "updater": v.get("updater").cloned().unwrap_or(Value::Null),
+        "console": v.get("console").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+fn update_dir(st: &Arc<AppState>) -> std::path::PathBuf {
+    let d = st.data_dir.join("updates");
+    std::fs::create_dir_all(&d).ok();
+    d
+}
+
+/// app.update.download：按清单 agent 节下载单个文件，验 SHA，进度进 update_prog + 运行日志
+pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, size: u64) -> Result<Value, String> {
+    {
+        let mut p = st.update_prog.lock().await;
+        *p = UpdateProgress { phase: "downloading".into(), total: size, ..Default::default() };
+    }
+    let target = update_dir(st).join(name);
+    // 已有且 SHA 对得上就复用，不断网重复下
+    if target.is_file() && !sha.trim().is_empty() {
+        if sha256_file(&target).map(|d| d.eq_ignore_ascii_case(sha.trim())).unwrap_or(false) {
+            let mut p = st.update_prog.lock().await;
+            *p = UpdateProgress { phase: "done".into(), received: size, total: size, file: target.to_string_lossy().to_string(), ..Default::default() };
+            st.push_log(format!("更新包已存在且校验通过，直接复用 {}", name)).await;
+            return Ok(json!({ "file": target.to_string_lossy(), "reused": true }));
+        }
+        let _ = std::fs::remove_file(&target);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "MssqlHA-agent")
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .map_err(|e| format!("下载失败：{}", e))?;
+    let resp = resp.error_for_status().map_err(|e| format!("下载失败：{}", e))?;
+    let mut resp = resp;
+    let total = resp.content_length().unwrap_or(size);
+    let mut file = tokio::fs::File::create(&target).await.map_err(|e| format!("创建更新文件失败：{}", e))?;
+    let mut hasher = Sha256::new();
+    let mut received = 0u64;
+    use tokio::io::AsyncWriteExt;
+    loop {
+        // chunk 按块取，避免 futures 依赖；none 表示流结束
+        let chunk = resp.chunk().await.map_err(|e| format!("下载中断：{}", e))?;
+        let done = chunk.is_none();
+        if let Some(c) = chunk {
+            file.write_all(&c).await.map_err(|e| format!("写入更新文件失败：{}", e))?;
+            hasher.update(&c);
+            received += c.len() as u64;
+            let mut p = st.update_prog.lock().await;
+            p.received = received;
+            p.total = total;
+        }
+        if done {
+            break;
+        }
+    }
+    file.flush().await.ok();
+    drop(file);
+    let digest = format!("{:x}", hasher.finalize());
+    if !sha.trim().is_empty() && !digest.eq_ignore_ascii_case(sha.trim()) {
+        let _ = std::fs::remove_file(&target);
+        let mut p = st.update_prog.lock().await;
+        *p = UpdateProgress { phase: "error".into(), error: "更新包校验失败".into(), ..Default::default() };
+        return Err("更新包 SHA256 校验失败，已删除".into());
+    }
+    {
+        let mut p = st.update_prog.lock().await;
+        *p = UpdateProgress { phase: "done".into(), received, total, file: target.to_string_lossy().to_string(), ..Default::default() };
+    }
+    st.push_log(format!("更新包就绪 {}（{} 字节，SHA 对上）", name, received)).await;
+    Ok(json!({ "file": target.to_string_lossy(), "received": received }))
+}
+
+/// app.update.push：控制台内网分发（无外网节点用），分片 base64 追加到 push-<id>.bin
+pub async fn push_chunk(st: &Arc<AppState>, id: &str, index: u64, total: u64, b64: &str) -> Result<Value, String> {
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("分发 id 非法".into());
+    }
+    // base64 解码（无新依赖，手写表）
+    let raw = decode_b64(b64)?;
+    let path = update_dir(st).join(format!("push-{}.bin", id));
+    if index == 0 {
+        let _ = std::fs::remove_file(&path);
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .map_err(|e| format!("写入分发包失败：{}", e))?;
+    f.write_all(&raw).map_err(|e| format!("写入分发包失败：{}", e))?;
+    {
+        let mut p = st.update_prog.lock().await;
+        *p = UpdateProgress { phase: "downloading".into(), received: index + 1, total, file: path.to_string_lossy().to_string(), ..Default::default() };
+    }
+    Ok(json!({ "received": index + 1, "total": total }))
+}
+
+/// app.update.apply：验 SHA → 拉起 ha-updater 接管（事务性替换+健康检查+失败回滚），agent 随即退出
+/// updater 自替换 V1 一起做：updaterFile/updaterSha 非空时先换 updater 自己。
+/// PS 替换路径已删除，不留两套。sha 必填；updater 二进制必须与 agent 同目录。
+pub async fn apply_pkg(
+    st: &Arc<AppState>,
+    file: &str,
+    sha: &str,
+    version: &str,
+    updater_file: &str,
+    updater_sha: &str,
+) -> Result<Value, String> {
+    let path = std::path::PathBuf::from(file);
+    if !path.is_file() {
+        return Err("更新包不存在，请先 download/push".into());
+    }
+    // updater 接管后负责二次校验，sha 必填
+    if sha.trim().is_empty() {
+        return Err("缺少更新包 SHA256，拒绝应用".into());
+    }
+    let d = sha256_file(&path)?;
+    if !d.eq_ignore_ascii_case(sha.trim()) {
+        return Err("更新包 SHA256 校验失败，拒绝应用".into());
+    }
+    let current_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{}", e))?;
+    let updater = current_exe.with_file_name(if cfg!(windows) { "ha-updater.exe" } else { "ha-updater" });
+    if !updater.is_file() {
+        return Err("缺少 ha-updater（请用含升级程序的版本包），拒绝应用".into());
+    }
+    let result_path = st.data_dir.join("updates").join("result.json");
+    {
+        let mut p = st.update_prog.lock().await;
+        *p = UpdateProgress { phase: "applying".into(), file: path.to_string_lossy().to_string(), ..Default::default() };
+    }
+    st.push_log(format!("更新已移交 ha-updater（目标版本 {}）：本进程即将退出，稍后以新版本归来", version)).await;
+    // detached 拉起 updater，把接力棒交出去；本进程退出后 updater 才动手
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.args(["/c", "start", "", &updater.to_string_lossy()]);
+    cmd.arg("--exe").arg(&current_exe)
+        .arg("--new").arg(&path)
+        .arg("--sha").arg(sha.trim())
+        .arg("--port").arg(st.port.to_string())
+        .arg("--pid").arg(std::process::id().to_string())
+        .arg("--data-dir").arg(&st.data_dir)
+        .arg("--version").arg(version)
+        .arg("--result").arg(&result_path);
+    if !updater_file.trim().is_empty() {
+        cmd.arg("--updater-new").arg(updater_file.trim())
+            .arg("--updater-sha").arg(updater_sha.trim());
+    }
+    #[cfg(windows)]
+    cmd.spawn().map_err(|e| format!("拉起升级程序失败：{}", e))?;
+    #[cfg(not(windows))]
+    std::process::Command::new(&updater)
+        .arg("--exe").arg(&current_exe)
+        .arg("--new").arg(&path)
+        .arg("--sha").arg(sha.trim())
+        .arg("--port").arg(st.port.to_string())
+        .arg("--pid").arg(std::process::id().to_string())
+        .arg("--data-dir").arg(&st.data_dir)
+        .arg("--version").arg(version)
+        .arg("--result").arg(&result_path)
+        .spawn()
+        .map_err(|e| format!("拉起升级程序失败：{}", e))?;
+    // 给 updater 一点时间完成 detached，再退出（避免父子进程树连带）
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    std::process::exit(0);
+}

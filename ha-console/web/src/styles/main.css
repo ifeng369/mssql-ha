@@ -1,0 +1,14 @@
+:root{
+  --brand:#2f54eb;--brand-strong:#1d39c4;--brand-soft:#eef2ff;
+  --text-1:#1f2329;--border:#e8ebf1;
+  --td-brand-color:#2f54eb;
+}
+*{box-sizing:border-box}
+html,body,#app{height:100%;margin:0}
+body{overflow:hidden;background:#fff;color:var(--text-1);font-family:'Microsoft YaHei UI','Microsoft YaHei',system-ui,sans-serif;font-size:14px}
+.app-shell{position:relative;display:flex;width:100%;height:100vh;overflow:hidden}
+.main-col{display:flex;flex:1;flex-direction:column;min-width:0}
+.page-area{display:flex;flex:1;flex-direction:column;min-height:0;padding:16px 20px;background:#fff}
+.view-wrap{flex:1;min-height:0;overflow-y:auto;padding-right:2px}
+.card{border:1px solid var(--border);border-radius:14px;background:#fff;padding:20px}
+.t-button{border-radius:8px}

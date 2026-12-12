@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="./src/assets/mssqlha.svg" />
+    <title>MssqlHA</title>
+    <style>
+      #boot{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#f5f7fb;color:#2f54eb;font-family:'Microsoft YaHei',system-ui,sans-serif}
+      #boot.boot-hide{opacity:0;transition:opacity .18s}
+    </style>
+  </head>
+  <body>
+    <div id="boot">MssqlHA 启动中…</div>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
