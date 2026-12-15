@@ -1,5 +1,6 @@
 mod discover;
 mod model;
+mod net;
 mod mssql;
 mod pairing;
 mod rpc;
@@ -71,3 +72,4 @@ fn data_dir() -> std::path::PathBuf {
     }
     std::path::PathBuf::from("./data")
 }
+

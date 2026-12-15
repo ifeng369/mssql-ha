@@ -766,7 +766,10 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &st
             for n in c.nodes.iter_mut() { n.role = if Some(n.id.clone()) == lid { Role::Primary } else { Role::Secondary }; n.is_leader = Some(n.id.clone()) == lid; }
             c.phase = Phase::Operational;
             if c.term == 0 { c.term = 1; }
+            let is_leader = c.leader_id.as_ref().map(|id| c.nodes.iter().any(|n| n.id == *id && n.ip == local_ip())).unwrap_or(false);
+            let vip = c.vip_rw.clone();
             drop(c);
+            if is_leader { let _ = crate::net::bind_vip(&vip); }
             persist_nodes(st).await;
             Ok(json!({"ok": true}))
         }
@@ -791,8 +794,20 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &st
             persist_nodes(st).await;
             Ok(json!({"ok": true}))
         }
+        "cluster.bindVip" => {
+            let mut vip = params.get("vip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if vip.is_empty() { let c = st.cluster.read().await; vip = c.vip_rw.clone(); }
+            match crate::net::bind_vip(&vip) { Ok(m) => { st.push_log(m); Ok(json!({"ok": true})) } Err(e) => Err(e) }
+        }
+        "cluster.unbindVip" => {
+            let mut vip = params.get("vip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if vip.is_empty() { let c = st.cluster.read().await; vip = c.vip_rw.clone(); }
+            match crate::net::unbind_vip(&vip) { Ok(m) => { st.push_log(m); Ok(json!({"ok": true})) } Err(e) => Err(e) }
+        }
         "cluster.failover" => {
             let to = params.get("toId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            // old leader ip before switch
+            let old_leader_ip = { let c = st.cluster.read().await; c.nodes.iter().find(|n| n.is_leader).map(|n| n.ip.clone()) };
             let mut c = st.cluster.write().await;
             if c.phase != Phase::Operational {
                 return Err("集群未处于运行态，无法切换".into());
@@ -801,10 +816,27 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &st
                 n.is_leader = n.id == to;
                 if n.id == to { n.role = Role::Primary; } else { n.role = Role::Secondary; }
             }
-            c.leader_id = Some(to);
+            c.leader_id = Some(to.clone());
             c.term += 1;
+            let new_leader_ip = c.nodes.iter().find(|n| n.id == to).map(|n| n.ip.clone());
+            let vip = c.vip_rw.clone();
             drop(c);
             persist_nodes(st).await;
+            // unbind on old leader, bind on new leader
+            if let Some(ip) = old_leader_ip.clone() {
+                if Some(ip.clone()) != new_leader_ip {
+                    let url = format!("http://{}:18630/rpc", if ip == local_ip() { "127.0.0.1".to_string() } else { ip.clone() });
+                    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap_or_default();
+                    let _ = client.post(&url).json(&json!({"method":"cluster.unbindVip","params":{"vip":vip}})).send().await;
+                }
+            }
+            if let Some(ip) = new_leader_ip.clone() {
+                let url = format!("http://{}:18630/rpc", if ip == local_ip() { "127.0.0.1".to_string() } else { ip.clone() });
+                let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap_or_default();
+                let _ = client.post(&url).json(&json!({"method":"cluster.bindVip","params":{"vip":vip}})).send().await;
+                // also bind locally if same node
+                if ip == local_ip() { let _ = crate::net::bind_vip(&vip); }
+            }
             Ok(json!({"ok": true}))
         }
         "cluster.removeNode" => {
