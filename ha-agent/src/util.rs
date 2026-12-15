@@ -51,26 +51,42 @@ pub(crate) fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
         }
         t
     };
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=' && !b.is_ascii_whitespace()).collect();
+    // 只去掉空白，保留 '=' 填充符，按标准 base64 处理尾部不完整组
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err("base64 长度非法".into());
+    }
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
     let mut i = 0;
-    while i + 4 <= bytes.len() {
+    while i < bytes.len() {
+        // 统计本组末尾的 '=' 数量（0/1/2），并把 '=' 视作 0 参与移位
+        let mut pad = 0usize;
         let mut n = 0u32;
         for k in 0..4 {
-            let v = T[bytes[i + k] as usize];
-            if v == 255 {
-                return Err("base64 非法".into());
+            let c = bytes[i + k];
+            if c == b'=' {
+                pad += 1;
+                n <<= 6;
+            } else {
+                let v = T[c as usize];
+                if v == 255 {
+                    return Err("base64 非法".into());
+                }
+                n = (n << 6) | v as u32;
             }
-            n = (n << 6) | v as u32;
         }
+        // pad 只允许出现在末组；这里保守地按组输出
         out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad == 0 {
+            out.push(n as u8);
+        }
         i += 4;
-    }
-    let pad = s.chars().rev().take_while(|c| *c == '=').count().min(2);
-    for _ in 0..pad {
-        out.pop();
     }
     Ok(out)
 }

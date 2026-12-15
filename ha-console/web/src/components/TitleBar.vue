@@ -6,7 +6,7 @@ function close() { void api.windowClose(); }
 </script>
 
 <template>
-  <header class="titlebar">
+  <header class="titlebar" data-tauri-drag-region>
     <div class="titlebar-left">
       <NotificationIcon class="bell" />
       <span class="welcome">欢迎使用 MssqlHA 控制台</span>

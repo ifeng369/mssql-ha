@@ -11,4 +11,3 @@ body{overflow:hidden;background:#fff;color:var(--text-1);font-family:'Microsoft 
 .page-area{display:flex;flex:1;flex-direction:column;min-height:0;padding:16px 20px;background:#fff}
 .view-wrap{flex:1;min-height:0;overflow-y:auto;padding-right:2px}
 .card{border:1px solid var(--border);border-radius:14px;background:#fff;padding:20px}
-.t-button{border-radius:8px}

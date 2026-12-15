@@ -1,4 +1,4 @@
-import type { BackupFile, BackupPlan, ClusterBrief, ClusterStatus, HaNode, LogLine, UpdateCheck, UpdateStatus } from '@/types';
+﻿import type { BackupFile, BackupPlan, ClusterBrief, ClusterStatus, DbInstance, HaNode, LogLine, MssqlSetupReport, UpdateCheck, UpdateStatus } from '@/types';
 import { mockCall } from './mock';
 import { emit, on as onEvent } from './events';
 import { invoke } from '@tauri-apps/api/core';
@@ -41,17 +41,29 @@ export function on(name: string, h: (d: any) => void) {
 
 export const api = {
   info: () => call('app.info'),
-  status: () => call<ClusterStatus>('cluster.status'),
+  status: (timeoutMs?: number) => call<ClusterStatus>('cluster.status', {}, timeoutMs ?? 30000),
   discover: () => call<HaNode[]>('cluster.discover'),
   scanLan: () => call<ClusterBrief[]>('cluster.scanLan', {}, 60000),
+  /** 控制端独立扫描：Tauri 直扫本机各网段 :18630，不经任何 agent 中转；浏览器演示走 mock */
+  scanOnline: () => isNative ? invoke<ClusterBrief[]>('scan_online') : mockCall<ClusterBrief[]>('cluster.scanLan'),
   probe: (ip: string) => call<ClusterBrief>('cluster.probe', { ip }, 15000),
-  pairCode: () => call<{ code: string; expiresIn: number }>('cluster.pairCode'),
-  join: (ip: string, code: string) => call<ClusterStatus>('cluster.join', { ip, code }),
-  create: (name: string, password: string) => call<ClusterStatus>('cluster.create', { name, password }),
+  join: (ip: string, password: string, saUser = '', saPassword = '', dbPort?: number) =>
+    call<ClusterStatus>('cluster.join', { ip, password, ...(saUser ? { saUser } : {}), ...(saPassword ? { saPassword } : {}), ...(dbPort ? { dbPort } : {}) }, 180000),
+  create: (name: string, password: string, saUser = '', saPassword = '', dbPort?: number) =>
+    call<ClusterStatus>('cluster.create', { name, password, ...(saUser ? { saUser } : {}), ...(saPassword ? { saPassword } : {}), ...(dbPort ? { dbPort } : {}) }, 180000),
+  /** 初始化/复检节点数据库：agent 自动建 Ha 用户，失败再带 SA 账号密码重试 */
+  removeNode: (ip: string, dbPort?: number) => call<ClusterStatus>('cluster.removeNode', { ip, dbPort }, 30000),
+  verifyNode: (ip: string, password: string, saUser = '', saPassword = '', dbPort?: number) =>
+    call<{ node: HaNode; mssql: any[]; dbRunning: boolean }>('cluster.verifyNode', { ip, password, ...(saUser ? { saUser } : {}), ...(saPassword ? { saPassword } : {}), ...(dbPort ? { dbPort } : {}) }, 180000),
+  /** 发现本机运行中的数据库实例（原生 / Docker / Podman） */
+  dbInstances: () => call<{ instances: DbInstance[] }>('cluster.dbInstances', {}, 30000),
   auth: (password: string, ip = '') => call<{ ok: boolean }>('cluster.auth', { password, ip }),
-  deploy: () => call<{ ok: boolean }>('cluster.deploy', {}, 0),
-  deployNode: (id: string) => call<ClusterStatus>('cluster.deployNode', { id }, 60000),
   failover: (toId: string) => call<ClusterStatus>('cluster.failover', { toId }, 60000),
+  start: () => call<ClusterStatus>('cluster.start', {}, 30000),
+  stop: () => call<ClusterStatus>('cluster.stop', {}, 30000),
+  setVip: (vipRw: string, vipRo: string) => call<ClusterStatus>('cluster.setVip', { vipRw, vipRo }, 30000),
+  /** MSSQL 自动配置：在当前连接的 agent 本机执行（SA 启用+密码、TCP、重启、防火墙、验登录） */
+  setup: (login: string, password: string, port: number, saPassword?: string) => call<MssqlSetupReport>('cluster.mssqlSetup', { login, password, port, ...(saPassword ? { saPassword } : {}) }, 180000),
   plan: () => call<BackupPlan>('backup.plan'),
   savePlan: (plan: BackupPlan) => call<BackupPlan>('backup.savePlan', plan),
   files: () => call<BackupFile[]>('backup.files'),
@@ -76,8 +88,8 @@ export const api = {
     if (!isNative) return Promise.resolve(`mock://${ip}`);
     return invoke<string>('set_agent_target', { ip });
   },
-  windowMinimize: () => call('window.minimize'),
-  windowClose: () => call('window.close'),
+  windowMinimize: () => isNative ? invoke<void>('window_minimize') : Promise.resolve(),
+  windowClose: () => isNative ? invoke<void>('window_close') : Promise.resolve(),
 };
 export { emit };
 export { on as onEvent } from './events';

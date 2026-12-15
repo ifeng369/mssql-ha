@@ -1,24 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
 import type { HaNode, UpdateAsset, UpdateCheck } from '@/types';
 
-const consoleVer = ref('');
 const check = ref<UpdateCheck | null>(null);
 const checking = ref(false);
 const consoleBusy = ref(false);
 const relayBusy = ref(false);
 const relayLog = ref<string[]>([]);
 const updatedNodes = ref<Set<string>>(new Set());
-
-onMounted(async () => {
-  try {
-    const info = await api.info() as any;
-    consoleVer.value = info?.version ?? '';
-  } catch { /* mock/离线时留空 */ }
-});
 
 function verCmp(a: string, b: string): number {
   const pa = a.split('.').map((x) => parseInt(x, 10) || 0);
@@ -30,7 +22,15 @@ function verCmp(a: string, b: string): number {
   return 0;
 }
 
-const nodes = computed<HaNode[]>(() => state.cluster?.nodes ?? []);
+const nodes = computed<HaNode[]>(() => {
+  const list = state.cluster?.nodes ?? [];
+  const byIp = new Map<string, HaNode>();
+  for (const n of list) {
+    const prev = byIp.get(n.ip);
+    if (!prev || (n.agentVersion || '') > (prev.agentVersion || '') || (!prev.online && n.online)) byIp.set(n.ip, n);
+  }
+  return [...byIp.values()];
+});
 function needUpdate(n: HaNode): boolean {
   if (!check.value?.latest) return false;
   return verCmp(check.value.latest, n.agentVersion || '0.0.0') > 0;
@@ -142,13 +142,14 @@ async function relayAll() {
 <template>
   <div class="about-grid">
     <div class="card">
-      <div class="card-title">管理端（控制台）</div>
-      <p class="muted">Tauri + Vue3 + TDesign · 当前版本 {{ consoleVer || '未知' }}</p>
+      <div class="card-title-row">
+        <span class="card-title">管理端（控制台）</span>
+        <t-button size="small" variant="outline" :loading="checking" @click="doCheck">检查更新</t-button>
+      </div>
       <div v-if="check?.console" class="upd-line">
         <span>最新 {{ check.latest }}：{{ check.notes || '常规更新' }}</span>
       </div>
       <div class="btn-row">
-        <t-button variant="outline" :loading="checking" @click="doCheck">检查更新</t-button>
         <t-button
           v-if="check?.hasUpdate && check?.console"
           theme="primary" :loading="consoleBusy"
@@ -156,11 +157,20 @@ async function relayAll() {
         >下载并更新管理端</t-button>
       </div>
       <p v-if="!isNative" class="muted">浏览器演示模式下更新按钮仅走 mock，不会真下载。</p>
-      <p v-else class="muted">点击后下载验包、拉起安装器，本程序自动退出，安装器接管后续。</p>
     </div>
 
     <div class="card">
-      <div class="card-title">节点 agent（一键分发）</div>
+      <div class="card-title-row">
+        <span class="card-title">节点 agent</span>
+        <span style="display:flex;gap:8px">
+          <t-button size="small" variant="outline" :loading="checking" @click="doCheck">检查 agent 更新</t-button>
+          <t-button
+            size="small" theme="primary" :loading="relayBusy"
+            :disabled="!check?.hasUpdate || !check?.agent"
+            @click="relayAll"
+          >更新全部节点</t-button>
+        </span>
+      </div>
       <p class="muted">控制台下载一次，内网逐节点中转；无外网节点同样可达。当前共 {{ nodes.length }} 节点。</p>
       <t-table
         :data="nodes" row-key="id" size="small"
@@ -173,22 +183,9 @@ async function relayAll() {
       >
         <template #online="{ row }">{{ row.online ? '在线' : '离线' }}{{ needUpdate(row) ? ' · 待更新' : '' }}{{ updatedNodes.has(row.id) ? ' · 已分发' : '' }}</template>
       </t-table>
-      <div class="btn-row">
-        <t-button variant="outline" :loading="checking" @click="doCheck">检查 agent 更新</t-button>
-        <t-button
-          theme="primary" :loading="relayBusy"
-          :disabled="!check?.hasUpdate || !check?.agent"
-          @click="relayAll"
-        >下载并分发到全部在线节点</t-button>
-      </div>
       <div v-if="relayLog.length" class="relay-log">
         <div v-for="(l, i) in relayLog" :key="i">{{ l }}</div>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">关于 MssqlHA</div>
-      <p class="muted">3节点 MSSQL 高可用控制台 · 布局参考 FrpUI。</p>
     </div>
   </div>
 </template>
@@ -196,6 +193,7 @@ async function relayAll() {
 <style scoped>
 .about-grid{display:flex;flex-direction:column;gap:12px}
 .card-title{font-size:15px;font-weight:600}
+.card-title-row{display:flex;align-items:center;justify-content:space-between}
 .muted{font-size:13px;color:#4e5969}
 .upd-line{font-size:13px;margin:8px 0;color:#2f54eb}
 .btn-row{display:flex;gap:10px;margin-top:10px}

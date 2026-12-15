@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.mssqlha.console",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm --prefix ../web run dev -- --port 5174 --strictPort",
     "devUrl": "http://localhost:5174",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm --prefix ../web run build",
     "frontendDist": "../web/dist"
   },
   "app": {
@@ -15,14 +15,14 @@
         "label": "main",
         "title": "MssqlHA",
         "width": 1100,
-        "height": 700,
+        "height": 820,
         "minWidth": 1000,
-        "minHeight": 640,
+        "minHeight": 700,
         "center": true,
         "decorations": false,
         "resizable": true,
         "shadow": true,
-        "visible": false,
+        "visible": true,
         "backgroundColor": "#f5f7fb"
       }
     ],

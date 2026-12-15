@@ -1,8 +1,9 @@
+mod discover;
 mod model;
 mod mssql;
 mod pairing;
-mod precheck;
 mod rpc;
+mod setup;
 mod update;
 mod util;
 
@@ -23,8 +24,6 @@ enum Cmd {
         #[arg(long, default_value_t = 18630)]
         port: u16,
     },
-    /// 本机生成6位配对码（仅本机，5分钟有效）
-    PairCode,
     /// 本机状态速查
     Status,
 }
@@ -37,21 +36,19 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&data_dir).ok();
 
     match cli.cmd {
-        Cmd::PairCode => {
-            let mut p = pairing::PairingManager::new(&data_dir);
-            let (code, exp) = p.issue_code();
-            println!("{}", code);
-            eprintln!("本机指纹已绑定，有效期 {}s，错3次锁1分钟", exp);
-        }
         Cmd::Status => {
             let st = rpc::AppState::new(data_dir, 18630);
             let c = st.cluster.read().await;
             println!("{}", serde_json::to_string_pretty(&*c).unwrap());
         }
         Cmd::Serve { port } => {
-            // UDP 18631 广播发现：下一版在此起 tokio::net::UdpSocket 监听/广播 hello；
-            // V0.1 先保证 HTTP /rpc + 手动 IP 可用，同网段即可组网。
             let st = rpc::AppState::new(data_dir, port);
+            // UDP :18631 广播发现应答 + mDNS 发布：只对“未入集群”的节点生效，
+            // 加入集群后自动闭嘴（集群通过 VIP 访问，不再暴露节点）。
+            tokio::spawn(discover::spawn_responder(st.clone()));
+            tokio::spawn(discover::spawn_mdns(st.clone()));
+            // 节点健康巡检：10 秒一轮刷新各节点在线/数据库运行状态（重装库 → 未就绪）
+            tokio::spawn(rpc::spawn_peer_watch(st.clone()));
             let app = rpc::router(st);
             let addr = SocketAddr::from(([0, 0, 0, 0], port));
             tracing::info!("ha-agent listening on {}", addr);

@@ -8,18 +8,17 @@
 |---|---|---|---|
 | `app.info` | — | `{version,os,maximized}` | 控制台初始化 |
 | `cluster.status` | — | `ClusterStatus` | 轮询/展示主备/VIP/term；含 `clusterName/hasPassword` |
-| `cluster.discover` | — | `HaNode[]` | 已配对节点；UDP 18631/mDNS 下一版补自动发现 |
-| `cluster.pairCode` | — | `{code,expiresIn}` | 仅回环可调；6位/5分钟/错3锁1分钟/绑机器指纹/一次一废 |
-| `cluster.create` | `{name,password}` | `ClusterStatus` | 仅回环；集群名+密码(≥4位sha256)落盘 `cluster.json`，`hasPassword=true` |
+| `cluster.discover` | — | `HaNode[]` | 已配对节点；自动发现走 UDP 广播 :18631 + mDNS（见下） |
+| `cluster.create` | `{name,password,saUser?,saPassword?}` | `ClusterStatus` | 建空集群/认领：已弃用验证码，出厂态（`clusterId` 空）可被局域网直接认领；非出厂态仅回环可调。名称非空、密码(≥4位sha256)落盘 `cluster.json`，`hasPassword=true`。要求本机 SQL 端口可连（否则 `数据库未运行：…`），随后自动初始化本机 MSSQL 的 Ha 用户（`ha_admin`，密码=集群密码，见 join 的 ensure 语义），失败即拒绝创建、不落盘 |
 | `cluster.auth` | `{password,ip?}` | `{ok}` | 本机发起；带 ip 转发目标集群 agent 校验（入口选集群用），回环同端口走本地 |
-| `cluster.scanLan` | — | `ClusterBrief[]` | 本机发起；扫描所在/24网段:18630，首条为本机(isSelf)，mDNS接入前兜底 |
+| `cluster.scanLan` | — | `ClusterBrief[]` | 本机发起；扫描所在/24网段:18630，首条为本机(isSelf)，TCP 逐地址兜底 |
 | `cluster.probe` | `{ip}` | `ClusterBrief` | 本机发起；手动地址抓一次对端 status（host[:port]） |
-| `cluster.join` | `{ip,code}` | `ClusterStatus` | `ip` 可写 `host` 或 `host:port`；回环同端口本地验码，其余转发被控端 `cluster.accept` 远程验码，双边登记；加入成功后双向同步集群配置（名/密码哈希/备份计划，高 version 为准；被加入方仅出厂默认时采纳，防双集群误合并） |
-| `cluster.accept` | `{code,node,clusterId,...}` | `{node,clusterId,clusterName,passwordHash,plan}` | 被控端入口（局域网可调）：验本地码，登记对端（地址以TCP对端为准），回告自家节点+集群配置+备份计划 |
-| `cluster.deploy` | — | `{ok}` | 需3节点；paired→deploying→operational 异步屏障，首步 precheck 为真实检测（硬失败回滚 paired 中止） |
-| `cluster.precheck` | `{id?}` | `PrecheckReport` | 本机直查；带 id 且命中远端节点时转发该节点 agent 查完回传。7项：os/admin/mssql/disk/datadir(唯一硬失败)/port1433/peers |
-| `cluster.deployNode` | `{id}` | `ClusterStatus` | 单节点 MSSQL 安装；本机执行，远端转发目标 agent 的 `deploySelf`；转发成功后从远端回读该节点真实标记（真装耗时久，不再本地预标记）；防重入（装完前重复点直接报错） |
-| `cluster.deploySelf` | — | `{ok,dryRun,precheck}` | 局域网可调；防重入 → precheck 门禁（硬失败/缺配置直接 Err 中止）→ 起后台真实安装，进度打运行日志；`dryRun=true` 时只记录完整安装命令不执行 |
+| `cluster.join` | `{ip,password,saUser?,saPassword?}` | `ClusterStatus` | `ip` 可写 `host` 或 `host:port`；已弃用验证码——回环同端口本地初始化，其余转发被控端 `cluster.accept`，双边登记。`password` 是集群密码（明文，仅内存），也是被加节点自动初始化数据库时 Ha 用户（固定 `ha_admin`）的密码——控制端无需填库账号。目标机先查本机 SQL 端口（`MSSQL_PORT`，缺省1433）是否可连，不通即报 `数据库未运行：…`；再走 ensure：有 ha_admin 则验、密码不对则改、没有则新建+授 sysadmin，最后复验；特权通道三层降级——先在容器内用 SA 环境变量 / Win 原生 `sqlcmd -E` 修库，再回落 `saPassword` 参数，再回落 agent 环境变量 `MSSQL_SA_PASSWORD`；都没有则返回 `NEED_SA|<原因>`，界面提示补填 SA 账户(`saUser`，默认 sa)与密码后重试。初始化不过即拒绝加入，密码只进内存不落盘不记日志；结果进双方节点 `mssql[]`（含 `mssqlCheckedAt`/`dbRunning`）。加入成功后双向同步集群配置（名/密码哈希/备份计划，高 version 为准；被加入方仅出厂默认时采纳，防双集群误合并）；远程转发超时 180s（含验库） |
+| `cluster.accept` | `{node,clusterId,...,password,saUser?,saPassword?}` | `{node,clusterId,clusterName,passwordHash,plan,mssql}` | 被控端入口（局域网可调，无需验证码）：先查本机 SQL 端口可连，再用 `password` 初始化自家 Ha 用户（语义同 join），登记对端（地址以TCP对端为准），回告自家节点（含 `mssql[]` 初始化结果）+集群配置+备份计划 |
+| `cluster.nodeHealth` | — | `{ok,version,dbRunning,mssqlDeployed,mssqlVersion,mssqlCheckedAt,phase,clusterId,clusterName}` | 节点间心跳（10s 一轮，`spawn_peer_watch`），不含任何密码；控制台据此显示“离线 / 数据库未运行 / 未就绪” |
+| `cluster.verifySelf` | `{password,saUser?,saPassword?}` | `{node,mssql[],dbRunning}` | 目标节点自校验并初始化：非出厂、密码哈希匹配、SQL 可连后才建/修 `ha_admin`；写 `mssqlDeployed/mssqlVersion/mssqlCheckedAt/dbRunning` 并 `persist_nodes`。供 `verifyNode` 转发调用 |
+| `cluster.verifyNode` | `{ip,password,saUser?,saPassword?}` | `{node,mssql[],dbRunning}` | 控制台“初始化节点”入口（当前连接 agent 执行）：`ip` 是自己则本地 `verify_self`，否则转发目标 `cluster.verifySelf`（180s），成功把结论回写本地节点表。目标不在线报 `无法连接节点 …`，库没起报 `数据库未运行：…` |
+| `cluster.mssqlSetup` | `{login?,password,port?,saPassword?}` | `MssqlSetupReport{ok,steps[],login?}` | 手动装好的 MSSQL 自动配置（当前连接的 agent 本机执行）：容器模式跳过系统配置直接 ensure 指定登录（同 join 语义；建账户/改密码要当前 SA 密码，现填 `saPassword` 优先、空则回落 `MSSQL_SA_PASSWORD` 环境变量，都只进内存）；Win 原生走注册表开混合验证+TCP→重启服务→`sqlcmd -E` 设密码（login=sa 则开 SA；其它名则新建 SQL 登录+授 sysadmin，SA 不动）→netsh 放行→验登录；Linux 仅 sa 走 mssql-conf，非 sa 只验现成。Ha用户缺省 ha_admin（≤128字符），密码≥8位只进内存不记日志；逐项上报，登录验证通过才 ok |
 | `cluster.failover` | `{toId}` | `ClusterStatus` | 仅 operational 可切，term+1 |
 | `app.update.check` | — | `{current,latest,hasUpdate,notes,agent,updater,console}` | 读远端 `latest.json`（`releases/latest/download/latest.json`，version/tag_name/tag + notes/body 兼容），逐段比版本 |
 | `app.update.download` | `{which,url,sha256,file}` | `{file,path,size,sha256}` | which=agent\|updater\|console；下载到 `data/updates/` 并验 SHA256（不对直接删包报错） |
@@ -38,12 +37,14 @@ Release 布局（`v*` 标签触发 `.github/workflows/release.yml`）：Release 
 NSIS 安装包 + `latest.json`。`latest.json` 形如 `{version, notes, agent:{file,url,sha256}, updater:{...}, console:{...}}`
 （agent 侧 `check` 只认 version/tag_name/tag + notes/body + 三节透传；console 侧 Tauri `update_console(url,sha256,name)` 下载验 SHA 后拉起安装器）。
 控制台关于页双卡：管理端卡（版本/检查/下载更新）+ agent 卡（节点版本表 + 下载一次内网逐节点分发，hub 殿后）。
-LAN 内更新包分发与 `deployNode/deploySelf` 同级信任，包完整性靠 SHA256 保证。
-节点状态派生：`!online`→离线，`!mssqlDeployed`→未部署，否则在线。
+LAN 内更新包分发与 `join/accept` 同级信任，包完整性靠 SHA256 保证。
+节点状态派生（V1.0 五档）：`!online`→离线，`dbRunning===false`→数据库未运行，`!mssqlDeployed`→未就绪，
+`phase==='operational'`→在线，否则已就绪。节点重装库后由“初始化节点”重新验证（先自动，自动失败再填数据库账号密码重试）。
+发现规则（V1.0）：已加入集群的 agent 不再发布 mDNS、不应答 UDP 广播，控制端入口改为“扫描 VIP”（已知集群记忆 `mssqlha.knownClusters` 按 VIP/节点地址探活），扫不到即展示“新建空集群”表单。
 
 环境变量：`HA_SELF_IP` 优先作为本机身份（多网卡指定/单机多开联调），否则自动取本机出站网卡 IP。
 
-入口流程（V0.4）：控制台启动落在选集群 gate（默认路由 `#/select`）→ `scanLan` 自发现 + `probe` 手动添加 →
+入口流程（V1.0）：控制台启动落在 gate（默认路由 `#/select`）→ 按已知集群 VIP/节点地址并发 `probe`（`mssqlha.knownClusters`）→ 扫不到自动展示“新建空集群”表单（名称/密码/首个节点，节点来自 `scanOnline` 中 `factory=true` 的未入集群 agent 或手动地址）→
 点集群 → 有密码弹密码框（`auth{password,ip}` 经本机 agent 转发目标校验）→ `set_agent_target(ip)` 切换管理目标 →
 `enterCluster` 拉该集群 status/plan/files/logs → 进 `#/cluster`。管理页无密码门禁，未选集群直进会被打回 gate。
 Tauri 新增 `set_agent_target` 命令（host[:port] 校验，缺省 18630），`rpc` 转发到当前目标；浏览器 mock 环境 `setTarget` 为空操作。
@@ -51,23 +52,33 @@ Tauri 新增 `set_agent_target` 命令（host[:port] 校验，缺省 18630），
 单机多开联调注意：同机多实例共享 `%LOCALAPPDATA%\MssqlHA` 数据目录（cluster.json/plan.json/node_fp.txt），
 `scanLan` 只扫 `:18630` 默认端口，非默认端口实例需 `probe 127.0.0.1:端口` 手动添加；真机部署每机独立目录，无此问题。
 
-MSSQL 真实安装（V0.6 原生 + V0.7 容器；均未真跑：V0.6 等虚拟机，V0.7 待用户确认后用 podman 真跑；dry-run 链路已冒烟）：
-`deploySelf/deployNode` 走 `ha-agent/src/mssql.rs`：防重入 → precheck → 后台安装 → 端口轮询复检 → 置 `mssqlDeployed`。
-环境变量：`MSSQL_INSTALL_DRYRUN` 默认 `1`（只记命令不执行，日志脱敏 SAPWD/SA_PASSWORD；置 `0` 才真装）；
-`MSSQL_SA_PASSWORD`（真装必填，≥8位）；`MSSQL_MEDIA_DIR`（默认 `<data>/media`，Win 下找 setup.exe，可附 version.txt 声明版本）；
-`MSSQL_PID`（默认 Express；事务复制发布要 Standard+，Express 仅告警）；`MSSQL_INSTALL_TIMEOUT_MIN`（默认90）。
-Win 无人值守参数含 `SQLEngine,Replication`（发布端必需），日志 `setup exit=` + 完整输出落 `data/install-<时间>.log`；
-Linux 经 apt/yum 装 mssql-server + `mssql-conf -n setup`（仓库未配会明确报错指引）。
+UDP 广播发现（V0.8，已实现；单播验证通过，跨机广播待 VM 换新版 agent 后验）：
+agent 常驻 `src/discover.rs` 应答 UDP `:18631`，请求 `MSSQLHA_DISCOVER/1` 开头，回包 JSON
+`{proto,ip,port,clusterName,hasPassword,phase,nodeCount,factory,agentVersion}`；同机多开 bind 失败只记日志。
+Tauri `scan_online` 改定向广播：按本机各网段算广播地址发一包，1.5s 收包（去重+isSelf+本机多端口直连保留）。
+注意：Windows 防火墙需放行入站 UDP 18631（已加 `MSSQLHA-agent-discover` 规则）；Windows 不回环本机发出的定向广播，
+单机自发自收测不出，必须两台同网段机器验证（本机单播 127.0.0.1:18631 回包正常，逻辑已确认）。
 
-Docker 安装模式（V0.7，DEV/联调推荐，生产建议原生；用户本机实为 podman，已全链支持）：
-`MSSQL_INSTALL_MODE=docker|podman|native|auto`（docker/podman 均归一 container；默认 auto：对应运行时可用即用容器，否则回落原生）；
-`MSSQL_CONTAINER_RUNTIME=docker|podman`（默认 docker；podman 走 `podman ps/pull/run/exec/logs` 全链，dry-run 计划命令亦按此输出）；
-`MSSQL_DOCKER_IMAGE`（默认 `mcr.microsoft.com/mssql/server:2019-latest`，与方案 2019 Standard 对齐；可用环境变量覆盖为 2022-latest，podman 同样可 pull，首次约1.5GB）；`MSSQL_CONTAINER_NAME`（默认 mssqlha）；
-`MSSQL_PORT`（默认1433，容器 `-p 端口:1433`，precheck 端口项与复检轮询同步用此值）；
-`MSSQL_DATA_HOST_DIR`（留空用命名卷 `<容器名>-data`，设置则 bind 到宿主机目录）。
-容器已在跑→复用，已存在未跑→`docker start` 拉起，都没有→`pull`（首次约1.5GB）+`run -d --restart unless-stopped`；
-版本探测追加容器内 sqlcmd 回退（tools18 加 `-C` 跳证书校验）；precheck `mssql` 项 docker 感知（查容器而非系统服务）。
-不进 shell 直接调 docker（密码含特殊字符安全），`docker run` 参数拼装与日志脱敏共用一套代码。
+mDNS 发现（V0.8，已实现；同机发布+浏览已验证，跨机待 VM 换新版 agent 后验）：
+依赖 `mdns-sd 0.22`（纯 Rust，Win/Linux 通吃）。agent `spawn_mdns` 注册 `_mssqlha._tcp.local.`，
+实例名 `mssqlha-{IP段横杠}-{端口}`（hostname 不可靠时用 IP，保证唯一），TXT 短键
+`cn/cid/pw/ph/nn/fac/ver`（集群名/集群ID/有无密码/phase/节点数/是否出厂/agent版本），30 秒自检变化重注册。
+Tauri `scan_online` 内 `spawn_blocking` 浏览 2.5 秒，与广播/本机直连结果合并去重。
+同机验证：`cargo run --example mdns_probe` 命中 1 条（192.168.16.17:18630，fac=1）。
+注意：系统自带解析（Resolve-DnsName/nslookup）看不见该记录（疑入站 UDP 5353 被防火墙拦），以自家扫描结果为准。
+
+MSSQL 安装与 precheck（已删除）：`cluster.deploy/precheck/deployNode/deploySelf`、`precheck.rs`、
+`mssql.rs` 安装部分（InstallConfig/run_install/原生安装/dry-run）已整体删除，不再自动装库。
+模式探测环境变量保留（查找与验证用）：`MSSQL_INSTALL_MODE=docker|podman|native|auto`（默认 auto：运行时可用即按容器找，否则按原生直连）、
+`MSSQL_CONTAINER_RUNTIME=docker|podman`（默认 docker）；其余安装变量（DRYRUN/MEDIA_DIR/PID/TIMEOUT/IMAGE/NAME/DATA_HOST_DIR）已失效。
+
+MSSQL 自动配置（`cluster.mssqlSetup`，走 `ha-agent/src/setup.rs`）：只配不装，要求目标机已有实例。
+容器模式：账户/TCP 出厂即开，跳过系统配置，直接按端口反查容器 ensure 指定登录（没有则建、有则验、密码不对则改；建/改需 agent 环境变量 `MSSQL_SA_PASSWORD` 提供 SA，未设则只能验不能修）。
+Win 原生：`sqlcmd -?` 探测 → `Get-Service MSSQL*` 取服务名 → 注册表实例 ID（Instance Names）→
+`LoginMode=2`（混合验证）→ `SuperSocketNetLib\Tcp\Enabled=1` + IPAll 固定端口（清动态端口）→
+`Restart-Service` → `sqlcmd -E`（login=sa：`ALTER LOGIN sa …; ALTER LOGIN sa ENABLE;`；其它名：`CREATE LOGIN [名] …; ALTER SERVER ROLE sysadmin ADD MEMBER [名];`，标识符方括号转义，SA 不动）→
+`netsh` 放行（幂等，先删同名规则）→ `verify_mssql` 按Ha用户验登录。缺 sqlcmd 即中止（提示装 mssql-tools）。
+Linux 原生：先按Ha用户直验（已可用则跳过）；sa 失败才走 `mssql-conf set-sa-password`（stdin 管道喂两次确认）+ `systemctl restart`；非 sa 不存在则报错，不乱动 SA。
 
 ## 已验证（2026-12-12 本机）
 

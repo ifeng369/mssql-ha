@@ -1,6 +1,6 @@
 [package]
 name = "ha-agent"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "MssqlHA agent: election/VIP/sync/backup scheduler, headless service"
 
@@ -22,3 +22,7 @@ dirs = "5"
 sha2 = "0.10"
 anyhow = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+mdns-sd = "0.22"
+tiberius = "0.13"
+tokio-util = { version = "0.7", features = ["compat"] }
+

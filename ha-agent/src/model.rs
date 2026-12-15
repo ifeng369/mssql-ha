@@ -7,7 +7,6 @@ pub type NodeId = String;
 pub enum Phase {
     Unpaired,
     Paired,
-    Deploying,
     Operational,
 }
 
@@ -28,12 +27,22 @@ pub struct HaNode {
     pub os: String,
     pub agent_version: String,
     pub mssql_version: String,
-    /// 本机是否已装好 MSSQL（未部署 → 控制台显示“未部署”+部署按钮）
+    /// 是否具备可用 MSSQL（加入节点时验证通过即置 true；控制台据此显示状态/开放切换）
     #[serde(default)]
     pub mssql_deployed: bool,
+    /// 已验证的 MSSQL 实例（加入节点时按端口找到容器并验 SA 登录；密码不落盘不回传）
+    #[serde(default)]
+    pub mssql: Vec<MssqlCheck>,
+    /// 本机 1433 是否在监听（agent 巡检写入；库停了/重装中即为 false，控制台显示“数据库未运行”）
+    #[serde(default = "default_true")]
+    pub db_running: bool,
+    /// 最近一次 Ha 用户验证通过的时间（空 = 从未验证；重装库后需重新“初始化节点”）
+    #[serde(default)]
+    pub mssql_checked_at: String,
     pub phase: Phase,
     pub role: Role,
-    pub lag_sec: u64,
+    #[serde(rename = "lagMs", default)]
+    pub lag_ms: u64,
     pub online: bool,
     #[serde(default)]
     pub is_leader: bool,
@@ -57,6 +66,34 @@ pub struct ClusterStatus {
     pub nodes: Vec<HaNode>,
 }
 
+/// 加入节点时逐个验证的 MSSQL 实例：agent 按端口在本地找到容器并验指定Ha用户
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MssqlCheck {
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub container: String,
+    #[serde(default = "default_login")]
+    pub login: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+/// Ha用户缺省即 sa（老数据/只填端口密码时保持原行为）
+pub fn default_login() -> String {
+    "sa".into()
+}
+
+/// 老数据没有 dbRunning 字段，默认视为在运行（避免升级后误显示“数据库未运行”）
+fn default_true() -> bool {
+    true
+}
+
 /// 磁盘持久化的集群配置（data/cluster.json）：建集群保存，join 时被同步覆盖
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +104,10 @@ pub struct ClusterMeta {
     pub cluster_name: String,
     #[serde(default)]
     pub password_hash: String,
+    #[serde(default)]
+    pub vip_rw: String,
+    #[serde(default)]
+    pub vip_ro: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,21 +161,67 @@ pub struct RpcRequest {
     pub params: serde_json::Value,
 }
 
-/// precheck 单项：ok=false + fatal=true 为硬失败（阻断安装），其余只告警
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 自动配置单步结果（SA 启用/密码/TCP/服务重启/防火墙逐项上报，密码不进 message）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PrecheckItem {
+pub struct SetupStep {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub ok: bool,
-    pub fatal: bool,
-    pub detail: String,
+    #[serde(default)]
+    pub message: String,
 }
 
-/// precheck 报告：deploySelf/联合部署屏障先过此门禁，结果记入运行日志
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// MSSQL 自动配置报告：steps 全过且登录验证通过则 ok
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PrecheckReport {
+pub struct MssqlSetupReport {
+    #[serde(default)]
     pub ok: bool,
-    pub items: Vec<PrecheckItem>,
-    pub checked_at: String,
+    #[serde(default)]
+    pub steps: Vec<SetupStep>,
+    #[serde(default)]
+    pub login: Option<MssqlCheck>,
+    /// 实际使用的宿主机端口（端口占用时可能与请求端口不同）
+    #[serde(default)]
+    pub port: u16,
+}
+
+/// 本机发现的运行中数据库实例（原生 / Docker / Podman）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbInstance {
+    #[serde(default)]
+    pub id: String,
+    /// native | docker | podman
+    #[serde(default)]
+    pub kind: String,
+    /// docker | podman | ""（原生）
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub container_id: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub host_port: u16,
+    #[serde(default = "default_container_port")]
+    pub container_port: u16,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub selectable: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_container_port() -> u16 {
+    1433
 }

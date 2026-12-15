@@ -18,6 +18,7 @@ cargo run -- status      # 本机状态速查
 
 - `app.info / cluster.status / cluster.discover / cluster.pairCode / cluster.join`
 - `cluster.deploy` 联合部署屏障（precheck→mssql→repl→vip→backup→elect，失败回滚 paired）
+- `cluster.mssqlSetup` 手动装好的 MSSQL 自动配置（SA 启用+密码、TCP、服务重启、防火墙、验登录；容器版跳过系统配置直接验）
 - `cluster.failover / backup.plan / backup.savePlan(version+1广播) / backup.files / logs.read`
 - 配对码：6位、5分钟过期、错3次锁1分钟、绑定机器指纹
 - 发现：UDP 18631 广播 + 手动 IP 直连（mDNS 下一版）

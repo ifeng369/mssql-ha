@@ -1,96 +1,109 @@
-//! MSSQL 单节点真实安装：precheck 门禁通过后执行。
+//! MSSQL 查找与登录确保（加入节点/配置时用；单机单库；安装/部署功能已删除）。
 //!
-//! 三种模式（`MSSQL_INSTALL_MODE`：auto/docker/native，默认 auto，有 docker 就用容器）
-//! - docker：在 `docker info` 可用时拉镜像起容器（复用已存在容器），数据进命名卷，
-//!   1433 映射可配（`MSSQL_PORT`），DEV/联调最快；生产建议原生安装。
-//! - Windows 原生：在 `MSSQL_MEDIA_DIR`（默认 `<data>/media`）找 `setup.exe`，无人值守安装，
-//!   功能含 `SQLEngine,Replication`（事务复制发布要求主库有 Replication 功能）。
-//! - Linux 原生：包管理器装 `mssql-server`（需事先配好微软仓库），再 `mssql-conf -n setup` 初始化。
-//! - 安全阀：`MSSQL_INSTALL_DRYRUN` 默认 `1`（只记录完整命令不执行），置 `0` 才真正执行。
-//! - 进度全部打进运行日志（控制台“运行日志”页可见），装完复检通过才置 `mssql_deployed`。
+//! - 容器模式：`ps` 解析端口映射，找到宿主机端口对应的运行中容器，进容器执行 sqlcmd；
+//! - 原生模式：本机 sqlcmd 直连 127.0.0.1,<port>。
+//! - 密码只进内存，不记日志不回传。
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::rpc::AppState;
-
-pub struct InstallConfig {
-    pub dry_run: bool,
-    pub sa_password: String,
-    pub media_dir: PathBuf,
-    pub edition: String,
-    pub timeout_min: u64,
-    /// 原始请求：docker | podman | container | native | auto（默认 auto）
-    pub mode_req: String,
-    /// 容器运行时命令：docker | podman（默认 docker；装 podman 就设 podman）
-    pub runtime: String,
-    pub docker_image: String,
-    pub container_name: String,
-    pub port: u16,
-    /// 留空则用命名卷 `<容器名>-data`，设置则 bind 到宿主机目录
-    pub host_data_dir: Option<PathBuf>,
+/// 解析 sqlcmd 可执行文件路径。
+///
+/// 启动 agent 的进程可能没带上 SQL 安装时追加的 PATH（例如装完 SQL 没重启、或用别的方式拉起的服务），
+/// 直接 `Command::new("sqlcmd")` 就会 "program not found"。所以这里在 PATH 之外，
+/// 还去 SQL Server 客户端工具的标准目录里找一遍。结果缓存，进程内只探测一次。
+pub fn sqlcmd_path() -> String {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE
+        .get_or_init(resolve_sqlcmd)
+        .clone()
+        .unwrap_or_else(|| "sqlcmd".into())
 }
 
-impl InstallConfig {
-    pub fn from_env(data_dir: &std::path::Path) -> Result<Self, String> {
-        let dry_run = std::env::var("MSSQL_INSTALL_DRYRUN").map(|v| v != "0").unwrap_or(true);
-        let sa_password = std::env::var("MSSQL_SA_PASSWORD").unwrap_or_default();
-        if !dry_run && sa_password.len() < 8 {
-            return Err("MSSQL_SA_PASSWORD 未设置或短于8位（SQL Server 密码策略要求≥8位），已中止".into());
+fn resolve_sqlcmd() -> Option<String> {
+    // 显式指定优先：MSSQL_SQLCMD=C:\...\sqlcmd.exe
+    if let Ok(p) = std::env::var("MSSQL_SQLCMD") {
+        let p = p.trim().to_string();
+        if !p.is_empty() && std::path::Path::new(&p).is_file() {
+            return Some(p);
         }
-        let media_dir = std::env::var("MSSQL_MEDIA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| data_dir.join("media"));
-        let edition = std::env::var("MSSQL_PID").unwrap_or_else(|_| "Express".into());
-        let timeout_min = std::env::var("MSSQL_INSTALL_TIMEOUT_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(90);
-        let mode_req = std::env::var("MSSQL_INSTALL_MODE")
-            .map(|v| v.to_lowercase())
-            .map(|v| if ["docker", "podman", "container", "native"].contains(&v.as_str()) { v } else { "auto".into() })
-            .unwrap_or_else(|_| "auto".into());
-        let runtime = std::env::var("MSSQL_CONTAINER_RUNTIME").unwrap_or_else(|_| "docker".into());
-        let docker_image = std::env::var("MSSQL_DOCKER_IMAGE")
-            .unwrap_or_else(|_| "mcr.microsoft.com/mssql/server:2022-latest".into());
-        let container_name = std::env::var("MSSQL_CONTAINER_NAME").unwrap_or_else(|_| "mssqlha".into());
-        let port: u16 = std::env::var("MSSQL_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(1433);
-        let host_data_dir = std::env::var("MSSQL_DATA_HOST_DIR").ok().map(PathBuf::from);
-        Ok(Self { dry_run, sa_password, media_dir, edition, timeout_min, mode_req, runtime, docker_image, container_name, port, host_data_dir })
     }
+    if let Some(p) = which_sqlcmd() {
+        return Some(p);
+    }
+    #[cfg(windows)]
+    {
+        // %ProgramFiles%\Microsoft SQL Server\{150,160,170,...}\Tools\Binn\SQLCMD.EXE
+        for root in win_sql_roots() {
+            for file in ["SQLCMD.EXE", "sqlcmd.exe"] {
+                let c = root.join("Tools").join("Binn").join(file);
+                if c.is_file() {
+                    return Some(c.to_string_lossy().into_owned());
+                }
+            }
+        }
+        // %ProgramFiles%\Microsoft SQL Server\Client SDK\ODBC\<ver>\Tools\Binn\sqlcmd.exe
+        for root in win_sql_roots() {
+            if let Ok(rd) = std::fs::read_dir(root.join("Client SDK").join("ODBC")) {
+                for e in rd.flatten() {
+                    let c = e.path().join("Tools").join("Binn").join("sqlcmd.exe");
+                    if c.is_file() {
+                        return Some(c.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for c in ["/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/bin/sqlcmd"] {
+            if std::path::Path::new(c).is_file() {
+                return Some(c.into());
+            }
+        }
+    }
+    None
+}
 
-    /// RPC 直传覆盖（控制台 deploy 时免去远端设环境变量再重启 agent）：
-    /// `saPassword`（≥8位）/`mediaDir`/`installMode`/`dryRun`，缺席则保持环境变量值
-    pub fn apply_params(&mut self, params: &serde_json::Value) -> Result<(), String> {
-        if let Some(v) = params.get("dryRun") {
-            if let Some(b) = v.as_bool() {
-                self.dry_run = b;
-            } else if let Some(s) = v.as_str() {
-                self.dry_run = s != "0";
+/// 只在 PATH 里找（不调外部命令，避免又一层依赖）
+fn which_sqlcmd() -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        #[cfg(windows)]
+        let names: &[&str] = &["sqlcmd.exe", "SQLCMD.EXE"];
+        #[cfg(not(windows))]
+        let names: &[&str] = &["sqlcmd"];
+        for n in names {
+            let c = dir.join(n);
+            if c.is_file() {
+                return Some(c.to_string_lossy().into_owned());
             }
         }
-        if let Some(s) = params.get("saPassword").and_then(|v| v.as_str()) {
-            if !s.is_empty() {
-                self.sa_password = s.to_string();
-            }
-        }
-        if let Some(s) = params.get("mediaDir").and_then(|v| v.as_str()) {
-            if !s.trim().is_empty() {
-                self.media_dir = PathBuf::from(s.trim());
-            }
-        }
-        if let Some(s) = params.get("installMode").and_then(|v| v.as_str()) {
-            let v = s.to_lowercase();
-            if ["docker", "podman", "container", "native", "auto"].contains(&v.as_str()) {
-                self.mode_req = v;
-            }
-        }
-        if !self.dry_run && self.sa_password.len() < 8 {
-            return Err("SA 密码未给或短于8位（RPC 参数 saPassword 或环境变量 MSSQL_SA_PASSWORD），已中止".into());
-        }
-        Ok(())
     }
+    None
+}
+
+/// SQL Server 安装根目录候选：Program Files 下的 SQL Server 本体及其版本子目录
+#[cfg(windows)]
+fn win_sql_roots() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(base) = std::env::var(key) {
+            let root = std::path::PathBuf::from(base).join("Microsoft SQL Server");
+            if !v.contains(&root) {
+                v.push(root.clone());
+            }
+            if let Ok(rd) = std::fs::read_dir(&root) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && !v.contains(&p) {
+                        v.push(p);
+                    }
+                }
+            }
+        }
+    }
+    v
 }
 
 /// 生效模式：显式容器/原生直接采用；auto 则运行时可用就用容器，否则回落原生
@@ -119,157 +132,193 @@ pub async fn runtime_available(runtime: &str) -> bool {
         .await.ok().and_then(|r| r.ok()).map(|o| o.status.success()).unwrap_or(false)
 }
 
-/// 后台安装全流程：执行 → 复检 → 置位；结束必清 installing  guard（成功失败都清）
-pub async fn run_install(st: Arc<AppState>, cfg: InstallConfig) {
-    let mode = resolve_mode(&cfg.mode_req, &cfg.runtime).await;
-    let tag = if cfg.dry_run { "dry-run" } else { "real" };
-    st.push_log(format!("mssql install start (mode={} runtime={} {})", mode, cfg.runtime, tag)).await;
-    let r = if cfg.dry_run {
-        dry_run_plan(&st, &cfg, mode).await
-    } else if mode == "container" {
-        install_container(&st, &cfg).await
-    } else if cfg!(windows) {
-        install_windows(&st, &cfg).await
-    } else {
-        install_linux(&st, &cfg).await
+/// 确保指定端口的 Ha 用户可用（加入节点/建集群时自动调用，忽略调用方填的 Ha 凭证）：
+/// 1) 先用 (login, password) 直登；
+/// 2) 失败走特权通道修库：Win 原生 -E（agent 须管理员）；容器/原生用 SA 账户 + 当前 SA 密码
+///    （调用方现填优先，回落 agent 环境变量 MSSQL_SA_PASSWORD，只进内存）；
+/// 3) 特权通道不可用或 SA 密码不对 → needs_sa=true，由控制端向用户要 SA 账户与密码后重试。
+/// 返回 (验证结果, 是否缺 SA 凭证)。密码不记日志不回传。
+pub async fn ensure_login(
+    port: u16,
+    login: &str,
+    pw: &str,
+    sa_user: &str,
+    sa_pass: Option<&str>,
+) -> (crate::model::MssqlCheck, bool) {
+    use crate::model::MssqlCheck;
+    let mk = |ok: bool, message: String, version: String| MssqlCheck {
+        port, container: String::new(), login: login.into(), ok, message, version,
     };
-    match r {
-        Ok(()) => {
-            // 安装命令成功 ≠ 服务可用：轮询端口，通了才算数
-            match wait_tcp("127.0.0.1", cfg.port, 600).await {
-                true => {
-                    let cname = if mode == "container" { Some(cfg.container_name.as_str()) } else { None };
-                    let ver = detect_version(&cfg, cname).await;
-                    let mut c = st.cluster.write().await;
-                    if let Some(n) = c.nodes.first_mut() {
-                        n.mssql_deployed = true;
-                        if !ver.is_empty() {
-                            n.mssql_version = ver.clone();
-                        }
-                    }
-                    st.push_log(format!("mssql install done → deployed ({})", ver)).await;
-                }
-                false => {
-                    st.push_log(format!("mssql 安装命令已返回，但 {} 端口 10 分钟未通，请看运行日志与安装日志排障", cfg.port)).await;
-                }
-            }
-        }
-        Err(e) => {
-            st.push_log(format!("mssql install failed: {}", e)).await;
-        }
+
+    // 1) 先用 (login, password) 直登
+    if let Ok(ver) = tiberius_login(port, login, pw).await {
+        return (mk(true, format!("{} 登录成功", login), ver), false);
     }
-    st.installing.lock().await.remove("self");
+
+    // 2) 特权通道：SA 凭证（调用方现填优先，回落环境变量）
+    let sa_cred = sa_pass.filter(|s| !s.is_empty()).map(|s| s.to_string())
+        .or_else(|| std::env::var("MSSQL_SA_PASSWORD").ok().filter(|s| !s.is_empty()));
+
+    let Some(sa) = sa_cred else {
+        return (mk(false, format!("{} 不存在或密码不对；自动创建需要当前 SA 凭证", login), String::new()), true);
+    };
+
+    // 3) SA 登录
+    if tiberius_login(port, sa_user, &sa).await.is_err() {
+        return (mk(false, format!("SA 账户 {} 登录失败（密码不对或无权限）", sa_user), String::new()), true);
+    }
+
+    // 4) 幂等确保批
+    let sql = ensure_sql(login, pw);
+    if let Err(e) = tiberius_exec(port, sa_user, &sa, &sql).await {
+        return (mk(false, format!("{} 登录失败且自动修复失败（{}）", login, e), String::new()), false);
+    }
+
+    // 5) 重试登录
+    match tiberius_login(port, login, pw).await {
+        Ok(ver) => (mk(true, format!("账号不存在或密码已重置，已自动创建/更新 {} 并验证通过", login), ver), false),
+        Err(_) => (mk(false, format!("已尝试建账户/重置密码但 {} 登录仍失败", login), String::new()), false),
+    }
 }
 
-/// dry-run：只定位媒体/拼出完整命令记日志，不执行、不置位
-async fn dry_run_plan(st: &Arc<AppState>, cfg: &InstallConfig, mode: &str) -> Result<(), String> {
-    if mode == "container" {
-        st.push_log(format!("dry-run [container/{}]: 将执行 {}", cfg.runtime, mask_pw(&docker_run_cmdline(cfg)))).await;
-        st.push_log("dry-run 说明：首次需 pull 镜像（约1.5GB）；数据进命名卷（除非配了 MSSQL_DATA_HOST_DIR 做 bind）；容器已存在则复用/拉起".into()).await;
-    } else if cfg!(windows) {
-        let setup = locate_setup(&cfg.media_dir).ok_or_else(|| {
-            format!("未在 {} 找到 setup.exe（SQL Server 安装媒体解压到该目录，或放 SQLEXPR*.exe 离线包自动解压）", cfg.media_dir.display())
-        })?;
-        st.push_log(format!("dry-run: 将执行 {}", mask_pw(&windows_cmd(&setup, &cfg.sa_password)))).await;
-    } else {
-        st.push_log(format!("dry-run: 将执行 apt/yum 安装 mssql-server（{}版）+ mssql-conf 初始化", cfg.edition)).await;
-    }
-    if cfg.edition.eq_ignore_ascii_case("express") {
-        st.push_log("dry-run 提醒：Express 版只能做订阅端，事务复制发布要求 Standard 及以上，生产请置 MSSQL_PID=Standard".into()).await;
-    }
-    st.push_log("dry-run 未执行任何安装；就绪后置 MSSQL_INSTALL_DRYRUN=0 重按部署即真装（容器模式需运行时可用：docker 启 Desktop，podman 先 machine start）".into()).await;
+async fn tiberius_connect(port: u16, user: &str, pass: &str) -> Result<tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>, String> {
+    use tiberius::{AuthMethod, Client, Config};
+    use tokio::net::TcpStream;
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+    let mut config = Config::new();
+    config.host("127.0.0.1");
+    config.port(port);
+    config.authentication(AuthMethod::sql_server(user, pass));
+    config.trust_cert();
+    let tcp = TcpStream::connect(config.get_addr())
+        .await
+        .map_err(|e| format!("TCP 连接失败：{}", e))?;
+    tcp.set_nodelay(true).ok();
+    Client::connect(config, tcp.compat_write())
+        .await
+        .map_err(|e| format!("TDS 登录失败：{}", e))
+}
+
+async fn tiberius_login(port: u16, user: &str, pass: &str) -> Result<String, String> {
+    let mut client = tiberius_connect(port, user, pass).await?;
+    let stream = client.query("SET NOCOUNT ON; SELECT @@VERSION;", &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    let row = stream.into_row().await.map_err(|e| e.to_string())?;
+    let ver = row.and_then(|r| r.get::<&str, _>(0).map(|s| s.to_string()))
+        .unwrap_or_default();
+    let _ = client.close().await;
+    if ver.is_empty() { Err("empty version".into()) } else { Ok(ver.chars().take(60).collect()) }
+}
+
+async fn tiberius_exec(port: u16, user: &str, pass: &str, sql: &str) -> Result<(), String> {
+    let mut client = tiberius_connect(port, user, pass).await?;
+    client.execute(sql, &[]).await.map_err(|e| e.to_string())?;
+    let _ = client.close().await;
     Ok(())
 }
 
-fn windows_cmd(setup: &std::path::Path, sa: &str) -> String {
+/// 密码拼进 T-SQL 字符串：单引号双写转义
+fn tsql_quote(pw: &str) -> String {
+    pw.replace('\'', "''")
+}
+
+/// Ha用户拼进标识符位置：右方括号双写转义后套方括号（调用方已校验非空与长度）
+fn tsql_ident(name: &str) -> String {
+    name.replace(']', "]]")
+}
+
+/// 幂等确保批：没有则建（含 CHECK_POLICY）→ 密码统一改成配置密码 → 授 sysadmin
+fn ensure_sql(login: &str, pw: &str) -> String {
     format!(
-        "\"{}\" /Q /ACTION=Install /FEATURES=SQLEngine,Replication /INSTANCENAME=MSSQLSERVER \
-        /SQLSVCACCOUNT=\"NT Service\\MSSQLSERVER\" /SQLSVCSTARTUPTYPE=Automatic \
-        /SQLSYSADMINACCOUNTS=\"BUILTIN\\Administrators\" /SAPWD=\"{}\" /SECURITYMODE=SQL \
-        /TCPENABLED=1 /IACCEPTSQLSERVERLICENSETERMS /UPDATEENABLED=False",
-        setup.display(), sa
+        "IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name=N'{0}') CREATE LOGIN [{0}] WITH PASSWORD='{1}', CHECK_POLICY=OFF, CHECK_EXPIRATION=OFF; ALTER LOGIN [{0}] WITH PASSWORD='{1}', CHECK_POLICY=OFF, CHECK_EXPIRATION=OFF; IF IS_SRVROLEMEMBER('sysadmin', N'{0}') = 0 ALTER SERVER ROLE sysadmin ADD MEMBER [{0}];",
+        tsql_ident(login),
+        tsql_quote(pw),
     )
 }
 
-fn mask_pw(cmd: &str) -> String {
-    // 日志脱敏：/SAPWD="..." 与 *-SA_PASSWORD=... 置 ***
-    let mut out = String::new();
-    let mut rest = cmd;
-    while let Some(i) = rest.find("/SAPWD=\"") {
-        out.push_str(&rest[..i + 8]);
-        out.push_str("***");
-        match rest[i + 8..].find('"') {
-            Some(j) => {
-                out.push('"');
-                rest = &rest[i + 8 + j + 1..];
-            }
-            None => {
-                rest = "";
-                break;
-            }
-        }
-    }
-    out.push_str(rest);
-    // docker -e MSSQL_SA_PASSWORD=xxx / -e SA_PASSWORD=xxx：值截至空白或引号（先长后短，避免子串误伤）
-    let mut s = out;
-    for marker in ["MSSQL_SA_PASSWORD=", "SA_PASSWORD="] {
-        let mut o = String::new();
-        let mut r = s.as_str();
-        while let Some(i) = r.find(marker) {
-            o.push_str(&r[..i + marker.len()]);
-            o.push_str("***");
-            let tail = &r[i + marker.len()..];
-            let end = tail.find(|c: char| c == ' ' || c == '"' || c == '\'').unwrap_or(tail.len());
-            r = &tail[end..];
-        }
-        o.push_str(r);
-        s = o;
-    }
-    s
+/// 查登录是否存在：返回 1/0（None 表示特权通道本身不通）
+fn exists_sql(login: &str) -> String {
+    format!("SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.server_principals WHERE name=N'{}') THEN 1 ELSE 0 END;", login.replace('\'', "''"))
 }
 
-/// docker run 完整参数（display 与真实执行共用一套，避免两张皮）
-fn docker_run_args(cfg: &InstallConfig) -> Vec<String> {
-    let vol = match &cfg.host_data_dir {
-        Some(h) => format!("{}:/var/opt/mssql", h.display()),
-        None => format!("{}-data:/var/opt/mssql", cfg.container_name),
-    };
-    vec![
-        "run".into(), "-d".into(), "--name".into(), cfg.container_name.clone(),
-        "--restart".into(), "unless-stopped".into(),
-        "-e".into(), "ACCEPT_EULA=Y".into(),
-        "-e".into(), format!("MSSQL_SA_PASSWORD={}", cfg.sa_password),
-        "-e".into(), format!("SA_PASSWORD={}", cfg.sa_password), // 兼容 2019 及更早镜像
-        "-e".into(), format!("MSSQL_PID={}", cfg.edition),
-        "-p".into(), format!("{}:1433", cfg.port),
-        "-v".into(), vol,
-        cfg.docker_image.clone(),
-    ]
-}
-
-fn docker_run_cmdline(cfg: &InstallConfig) -> String {
-    format!("{} {}", cfg.runtime, docker_run_args(cfg).join(" "))
-}
-
-/// 不进 shell 直接调容器运行时（密码含特殊字符也安全），超时分钟级可配
-async fn run_rt(rt: &str, args: &[String], timeout_min: u64) -> Result<std::process::Output, String> {
-    let mut c = tokio::process::Command::new(rt);
-    c.args(args);
-    #[cfg(windows)]
-    {
-        c.creation_flags(0x08000000);
-    }
-    let timeout = Duration::from_secs(timeout_min * 60);
-    tokio::time::timeout(timeout, c.output())
+/// Windows 原生：sqlcmd -E（Windows 身份，须管理员）跑管理语句，返回 stdout
+#[cfg(windows)]
+async fn run_sqlcmd_e(port: u16, sql: &str) -> Result<String, String> {
+    let mut c = tokio::process::Command::new(sqlcmd_path());
+    c.args(["-S", &format!("127.0.0.1,{}", port), "-E", "-Q", sql, "-h", "-1", "-W"]);
+    c.creation_flags(0x08000000);
+    let out = tokio::time::timeout(Duration::from_secs(60), c.output())
         .await
-        .map_err(|_| format!("{} 命令超时（{}分钟）：{} {}", rt, timeout_min, rt, args.join(" ")))?
-        .map_err(|e| format!("启动 {} 失败：{}（确认已安装且 agent 能调到它）", rt, e))
+        .map_err(|_| "sqlcmd 执行超时（60s）".to_string())?
+        .map_err(|e| format!("sqlcmd 启动失败：{}", e))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let tail = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let short: String = tail.chars().rev().take(300).collect::<String>().chars().rev().collect();
+        Err(short.replace('\n', " ").trim().to_string())
+    }
 }
 
-/// `ps -a` 解析出 (容器名, 是否运行中)
-async fn container_ps_all(rt: &str) -> Vec<(String, bool)> {
+/// Windows 原生：特权通道查登录是否存在
+#[cfg(windows)]
+async fn native_login_exists(port: u16, login: &str) -> Option<bool> {
+    run_sqlcmd_e(port, &exists_sql(login)).await.ok().map(|o| o.lines().next().unwrap_or("").trim() == "1")
+}
+
+/// Windows 原生：-E 跑幂等确保批
+#[cfg(windows)]
+async fn native_ensure(port: u16, login: &str, pw: &str) -> Result<(), String> {
+    run_sqlcmd_e(port, &ensure_sql(login, pw)).await.map(|_| ())
+}
+
+/// 进容器以指定登录跑 SQL（tools18 优先，需 -C），成功返回 stdout
+async fn run_container(name: &str, login: &str, pw: &str, rt: &str, sql: &str) -> Result<String, String> {
+    for (tool, trust) in [("/opt/mssql-tools18/bin/sqlcmd", true), ("/opt/mssql-tools/bin/sqlcmd", false)] {
+        let mut c = tokio::process::Command::new(rt);
+        c.args(["exec", name, tool, "-S", "localhost", "-U", login, "-P", pw]);
+        if trust {
+            c.arg("-C");
+        }
+        c.args(["-Q", sql, "-h", "-1", "-W"]);
+        #[cfg(windows)]
+        {
+            c.creation_flags(0x08000000);
+        }
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), c.output()).await {
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            }
+            let tail = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let short: String = tail.chars().rev().take(200).collect::<String>().chars().rev().collect();
+            let msg = short.replace('\n', " ").trim().to_string();
+            // 登录失败就别试另一个 tools 了，直接报
+            if msg.contains("18456") || msg.to_lowercase().contains("login failed") {
+                return Err(msg);
+            }
+        }
+    }
+    Err("容器内 SQL 语句执行失败（登录密码错或 SQL 未就绪）".into())
+}
+
+/// 容器：查登录是否存在（通道不通按不存在处理，ensure 批本身幂等）
+async fn container_login_exists(name: &str, login: &str, sa_user: &str, sa_pw: &str, rt: &str) -> bool {
+    run_container(name, sa_user, sa_pw, rt, &exists_sql(login))
+        .await.ok()
+        .and_then(|o| o.lines().next().map(|l| l.trim() == "1"))
+        .unwrap_or(false)
+}
+
+/// 容器：SA 跑幂等确保批
+async fn container_ensure(name: &str, login: &str, pw: &str, sa_user: &str, sa_pw: &str, rt: &str) -> Result<(), String> {
+    run_container(name, sa_user, sa_pw, rt, &ensure_sql(login, pw)).await.map(|_| ())
+}
+
+/// `ps -a` 解析出 (容器名, 是否运行中, 端口映射原文)
+async fn container_ps_ports(rt: &str) -> Vec<(String, bool, String)> {
     let mut c = tokio::process::Command::new(rt);
-    c.args(["ps", "-a", "--format", "{{.Names}}\t{{.Status}}"]);
+    c.args(["ps", "-a", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}"]);
     #[cfg(windows)]
     {
         c.creation_flags(0x08000000);
@@ -277,241 +326,355 @@ async fn container_ps_all(rt: &str) -> Vec<(String, bool)> {
     let out = tokio::time::timeout(Duration::from_secs(20), c.output()).await.ok().and_then(|r| r.ok());
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     text.lines().filter_map(|l| {
-        let (name, status) = l.split_once('\t')?;
-        Some((name.trim().to_string(), status.trim_start().starts_with("Up")))
+        let mut parts = l.splitn(3, '\t');
+        let name = parts.next()?.trim().to_string();
+        let status = parts.next().unwrap_or("").trim_start();
+        let ports = parts.next().unwrap_or("").trim().to_string();
+        if name.is_empty() { return None; }
+        Some((name, status.starts_with("Up"), ports))
     }).collect()
 }
 
-async fn install_container(st: &Arc<AppState>, cfg: &InstallConfig) -> Result<(), String> {
-    let rt = cfg.runtime.as_str();
-    if !runtime_available(rt).await {
-        return Err(format!("容器运行时 {} 不可用（info 失败）：docker 请先启动 Docker Desktop，podman 请先 podman machine start；DEV/测试推荐容器模式，生产建议原生安装", rt));
-    }
-    let ps = container_ps_all(rt).await;
-    match ps.iter().find(|(n, _)| n == &cfg.container_name) {
-        Some((_, true)) => {
-            st.push_log(format!("容器 {} 已在运行，直接复用（幂等，不重建）", cfg.container_name)).await;
-            return Ok(());
-        }
-        Some((_, false)) => {
-            st.push_log(format!("容器 {} 已存在但未运行，{} start 拉起…", cfg.container_name, rt)).await;
-            let out = run_rt(rt, &["start".into(), cfg.container_name.clone()], 5).await?;
-            if !out.status.success() {
-                return Err(format!("{} start 失败，尾部：{}", rt, tail_text(&out, 1500)));
-            }
-            return Ok(());
-        }
-        None => {}
-    }
-    st.push_log(format!("拉取镜像 {}（首次约1.5GB，请耐心）…", cfg.docker_image)).await;
-    let out = run_rt(rt, &["pull".into(), cfg.docker_image.clone()], 30).await?;
-    if !out.status.success() {
-        return Err(format!("镜像拉取失败（检查镜像名/网络/代理），尾部：{}", tail_text(&out, 1500)));
-    }
-    st.push_log(format!("exec: {}", mask_pw(&docker_run_cmdline(cfg)))).await;
-    let out = run_rt(rt, &docker_run_args(cfg), 5).await?;
-    if !out.status.success() {
-        return Err(format!("容器启动失败（端口被占最常见，改 MSSQL_PORT 换端口），尾部：{}", tail_text(&out, 1500)));
-    }
-    st.push_log(format!("容器 {} 已启动，数据卷见 -v 参数；后续轮询 {} 端口", cfg.container_name, cfg.port)).await;
-    Ok(())
+/// 宿主机端口是否映射到该容器（`0.0.0.0:1433->1433/tcp` 这类条目，逗号分隔多条）
+fn port_mapped(ports: &str, port: u16) -> bool {
+    let needle = format!(":{}->", port);
+    ports.split(',').any(|p| p.trim().contains(&needle))
 }
 
-/// media/setup.exe 或 media/*/setup.exe（一层）；只有 SQLEXPR*.exe 离线包时返回 None 由上游解压
-fn locate_setup(media: &std::path::Path) -> Option<PathBuf> {
-    let direct = media.join("setup.exe");
-    if direct.is_file() {
-        return Some(direct);
-    }
-    std::fs::read_dir(media).ok()?.flatten().find_map(|e| {
-        let p = e.path().join("setup.exe");
-        p.is_file().then_some(p)
-    })
+/// 进容器执行 sqlcmd 验登录，成功返回版本首行（tools18 优先，需 -C 跳自签校验）
+async fn container_login(name: &str, login: &str, pw: &str, rt: &str) -> Option<String> {
+    let out = run_container(name, login, pw, rt, "SET NOCOUNT ON; SELECT @@VERSION;").await.ok()?;
+    let t = out.lines().next().unwrap_or("").trim().to_string();
+    if t.is_empty() { None } else { Some(t.chars().take(60).collect()) }
 }
 
-/// 媒体目录只有 SQLEXPR*.exe 离线包时自动 `/x` 解压到 media/extracted（返回 setup.exe）
-async fn ensure_setup(st: &Arc<AppState>, cfg: &InstallConfig) -> Result<PathBuf, String> {
-    if let Some(s) = locate_setup(&cfg.media_dir) {
-        return Ok(s);
-    }
-    let mut packs: Vec<PathBuf> = std::fs::read_dir(&cfg.media_dir).map(|rd| rd.flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file() && p.file_name().and_then(|n| n.to_str())
-                .map(|n| { let u = n.to_uppercase(); u.starts_with("SQLEXPR") && u.ends_with(".EXE") })
-                .unwrap_or(false)
-        }).collect()).unwrap_or_default();
-    packs.sort();
-    let pack = packs.into_iter().next().ok_or_else(|| {
-        format!("未在 {} 找到 setup.exe 或 SQLEXPR*.exe（SQL Server 安装媒体解压/放到该目录即可）", cfg.media_dir.display())
-    })?;
-    let target = cfg.media_dir.join("extracted");
-    let setup = target.join("setup.exe");
-    if setup.is_file() {
-        return Ok(setup);
-    }
-    st.push_log(format!("发现离线包 {}，自动解压到 {}（约600MB，请耐心）…", pack.display(), target.display())).await;
-    let out = tokio::process::Command::new(&pack)
-        .arg(format!("/x:{}", target.display()))
-        .output().await.map_err(|e| format!("解压离线包失败：{}", e))?;
-    if !out.status.success() {
-        return Err(format!("离线包解压失败，尾部：{}", tail_text(&out, 1500)));
-    }
-    if setup.is_file() { Ok(setup) } else {
-        Err(format!("解压完成但 {} 下仍无 setup.exe，请检查离线包是否完整", target.display()))
-    }
-}
-
-async fn install_windows(st: &Arc<AppState>, cfg: &InstallConfig) -> Result<(), String> {
-    let setup = ensure_setup(st, cfg).await?;
-    st.push_log(format!("exec: {}", mask_pw(&windows_cmd(&setup, &cfg.sa_password)))).await;
-    let log_file = install_log_path(&st.data_dir);
-    // 注：含空格的值（如服务账户）整段做一个 Arg 传，Windows 下会自动加引号防拆分
-    let mut cmd = tokio::process::Command::new(&setup);
-    cmd.args(["/Q", "/ACTION=Install", "/FEATURES=SQLEngine,Replication", "/INSTANCENAME=MSSQLSERVER"])
-        .arg("/SQLSVCACCOUNT=NT Service\\MSSQLSERVER")
-        .args(["/SQLSVCSTARTUPTYPE=Automatic", "/SQLSYSADMINACCOUNTS=BUILTIN\\Administrators"])
-        .arg(format!("/SAPWD={}", cfg.sa_password))
-        .args(["/SECURITYMODE=SQL", "/TCPENABLED=1", "/IACCEPTSQLSERVERLICENSETERMS", "/UPDATEENABLED=False"]);
-    let timeout = std::time::Duration::from_secs(cfg.timeout_min * 60);
-    let out = tokio::time::timeout(timeout, cmd.output()).await
-        .map_err(|_| format!("安装超时（{}分钟），进程可能仍在后台继续，请查 SQL 安装日志", cfg.timeout_min))?
-        .map_err(|e| format!("启动 setup.exe 失败：{}（请确认以管理员运行 agent）", e))?;
-    let tail = tail_text(&out, 3000);
-    let _ = std::fs::write(&log_file, format!("STDOUT:\n{}\nSTDERR:\n{}",
-        String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
-    st.push_log(format!("setup exit={}，完整输出见 {}", out.status, log_file.display())).await;
-    if !out.status.success() {
-        return Err(format!("setup 退出码非0，尾部输出：{}", tail));
-    }
-    Ok(())
-}
-
-async fn install_linux(st: &Arc<AppState>, cfg: &InstallConfig) -> Result<(), String> {
-    // 已装则跳过，直接初始化检查
-    let has_pkg = tokio::process::Command::new("sh")
-        .args(["-c", "command -v /opt/mssql/bin/sqlservr || systemctl list-unit-files | grep -q mssql-server"])
-        .output().await.map(|o| o.status.success()).unwrap_or(false);
-    if !has_pkg {
-        let mgr = if cmd_exists("apt-get").await { "apt" } else if cmd_exists("yum").await { "yum" } else { "" };
-        if mgr.is_empty() {
-            return Err("未找到 apt-get/yum，请手动安装 mssql-server 后重按部署".into());
-        }
-        st.push_log(format!("{} 安装 mssql-server（需 root + 微软仓库已配置）…", mgr)).await;
-        let script = if mgr == "apt" {
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mssql-server"
-        } else {
-            "yum install -y mssql-server"
-        };
-        let out = run_shell(st, script, cfg.timeout_min).await?;
-        if !out.status.success() {
-            return Err(format!("包管理器安装失败（仓库未配最常见，按微软文档先配 mssql-server 仓库），尾部：{}", tail_text(&out, 1500)));
-        }
-    }
-    st.push_log(format!("mssql-conf 初始化（{}版）…", cfg.edition)).await;
-    // -n 非交互：环境变量传 EULA/密码/版本
-    let script = "/opt/mssql/bin/mssql-conf -n setup";
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.args(["-c", script])
-        .env("ACCEPT_EULA", "Y")
-        .env("MSSQL_SA_PASSWORD", &cfg.sa_password)
-        .env("MSSQL_PID", &cfg.edition);
-    let timeout = std::time::Duration::from_secs(20 * 60);
-    let out = tokio::time::timeout(timeout, cmd.output()).await
-        .map_err(|_| "mssql-conf 初始化超时（20分钟）".to_string())?
-        .map_err(|e| format!("启动 mssql-conf 失败：{}", e))?;
-    if !out.status.success() {
-        return Err(format!("mssql-conf 初始化失败，尾部：{}", tail_text(&out, 1500)));
-    }
-    // 确保开机自启+当前运行
-    let _ = run_shell(st, "systemctl enable --now mssql-server", 5).await;
-    Ok(())
-}
-
-async fn cmd_exists(bin: &str) -> bool {
-    tokio::process::Command::new("sh")
-        .args(["-c", &format!("command -v {}", bin)])
-        .output().await.map(|o| o.status.success()).unwrap_or(false)
-}
-
-async fn run_shell(_st: &Arc<AppState>, script: &str, timeout_min: u64) -> Result<std::process::Output, String> {
-    let timeout = std::time::Duration::from_secs(timeout_min * 60);
-    tokio::time::timeout(timeout, tokio::process::Command::new("sh").args(["-c", script]).output())
-        .await
-        .map_err(|_| format!("命令超时（{}分钟）：{}", timeout_min, script))?
-        .map_err(|e| format!("执行失败：{}：{}", script, e))
-}
-
-/// 轮询 TCP 端口，最长 wait_secs 秒
-async fn wait_tcp(host: &str, port: u16, wait_secs: u64) -> bool {
-    let addr = format!("{}:{}", host, port);
-    let mut waited = 0u64;
-    while waited < wait_secs {
-        if tokio::time::timeout(std::time::Duration::from_secs(2),
-            tokio::net::TcpStream::connect(&addr)).await.ok().and_then(|r| r.ok()).is_some() {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        waited += 5;
-    }
-    false
-}
-
-/// 版本探测：媒体 version.txt → 宿主机 sqlcmd → 容器内 sqlcmd（docker 模式） → 未知
-async fn detect_version(cfg: &InstallConfig, container: Option<&str>) -> String {
-    if let Ok(s) = std::fs::read_to_string(cfg.media_dir.join("version.txt")) {
-        let v = s.lines().next().unwrap_or("").trim().to_string();
-        if !v.is_empty() {
-            return v;
-        }
-    }
-    if let Some(v) = sqlcmd_version(None, &cfg.sa_password, "").await {
-        return v;
-    }
-    // 容器内工具链：2022 镜像是 tools18（需 -C 跳过自签证书校验），2019 是 tools
-    if let Some(name) = container {
-        for tool in ["/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/bin/sqlcmd"] {
-            if let Some(v) = sqlcmd_version(Some((name, tool)), &cfg.sa_password, &cfg.runtime).await {
-                return v;
-            }
-        }
-    }
-    "SQL Server（版本未知）".into()
-}
-
-/// 拉起 sqlcmd 查 @@VERSION：本机直调或进容器 exec；不通返回 None
-async fn sqlcmd_version(target: Option<(&str, &str)>, sa: &str, rt: &str) -> Option<String> {
-    let query = "SET NOCOUNT ON; SELECT @@VERSION;";
-    let mut c = tokio::process::Command::new(if target.is_some() { rt } else { "sqlcmd" });
-    if let Some((name, tool)) = target {
-        c.args(["exec", name, tool, "-S", "localhost", "-U", "sa", "-P", sa]);
-        if tool.contains("tools18") {
+/// 原生模式：sqlcmd 直连指定端口执行 SQL（先不带 -C，不通再带 -C 试 tools18）
+async fn native_sql(port: u16, login: &str, pw: &str, sql: &str) -> Result<String, String> {
+    let mut last = String::new();
+    for trust in [false, true] {
+        let mut c = tokio::process::Command::new(sqlcmd_path());
+        c.args(["-S", &format!("127.0.0.1,{}", port), "-U", login, "-P", pw]);
+        if trust {
             c.arg("-C");
         }
-        c.args(["-Q", query, "-h", "-1", "-W"]);
-    } else {
-        c.args(["-S", "localhost", "-U", "sa", "-P", sa, "-Q", query, "-h", "-1", "-W"]);
+        c.args(["-Q", sql, "-h", "-1", "-W"]);
+        #[cfg(windows)]
+        {
+            c.creation_flags(0x08000000);
+        }
+        match tokio::time::timeout(Duration::from_secs(60), c.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            }
+            Ok(Ok(out)) => {
+                let tail = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                last = tail.chars().rev().take(200).collect::<String>().chars().rev().collect();
+                // 密码错就别再试另一种信任模式了
+                if last.contains("18456") || last.to_lowercase().contains("login failed") {
+                    return Err(last.replace('\n', " ").trim().to_string());
+                }
+            }
+            Ok(Err(e)) => last = format!("sqlcmd 启动失败：{}", e),
+            Err(_) => last = "sqlcmd 执行超时（60s）".into(),
+        }
     }
+    Err(last.replace('\n', " ").trim().to_string())
+}
+
+/// 原生模式：本机 sqlcmd 直连指定端口验登录
+async fn native_login(port: u16, login: &str, pw: &str) -> Option<String> {
+    let out = native_sql(port, login, pw, "SET NOCOUNT ON; SELECT @@VERSION;").await.ok()?;
+    let t = out.lines().next().unwrap_or("").trim().to_string();
+    if t.is_empty() { None } else { Some(t.chars().take(60).collect()) }
+}
+
+/// 查找空闲宿主机端口（从 start 开始递增）
+pub async fn find_free_port(start: u16) -> u16 {
+    for offset in 0..32u16 {
+        let port = start.saturating_add(offset);
+        if port == 0 {
+            continue;
+        }
+        if tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
+            return port;
+        }
+    }
+    start
+}
+
+/// 命令是否存在
+async fn command_exists(cmd: &str) -> bool {
+    let mut c = tokio::process::Command::new(cmd);
+    c.arg("--version");
     #[cfg(windows)]
     {
         c.creation_flags(0x08000000);
     }
-    let out = tokio::time::timeout(Duration::from_secs(25), c.output()).await.ok()?.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let t = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
-    if t.is_empty() { None } else { Some(t.chars().take(60).collect()) }
+    tokio::time::timeout(Duration::from_secs(5), c.output())
+        .await
+        .map(|r| r.map(|o| o.status.success()).unwrap_or(false))
+        .unwrap_or(false)
 }
 
-fn install_log_path(data_dir: &std::path::Path) -> PathBuf {
-    data_dir.join(format!("install-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S")))
+fn parse_container_host_port(ports: &str) -> u16 {
+    for part in ports.split(',') {
+        let part = part.trim();
+        if let Some(idx) = part.find("->") {
+            let left = part[..idx].trim();
+            if let Some(colon) = left.rfind(':') {
+                if let Ok(p) = left[colon + 1..].parse::<u16>() {
+                    return p;
+                }
+            } else if let Ok(p) = left.parse::<u16>() {
+                return p;
+            }
+        }
+    }
+    0
 }
 
-fn tail_text(out: &std::process::Output, n: usize) -> String {
-    let mut s = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if s.len() > n {
-        s = format!("…{}", &s[s.len() - n..]);
+async fn list_container_instances(rt: &str) -> Vec<crate::model::DbInstance> {
+    let mut c = tokio::process::Command::new(rt);
+    c.args(["ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"]);
+    #[cfg(windows)]
+    {
+        c.creation_flags(0x08000000);
     }
-    s.replace('\n', " ")
+    let out = match tokio::time::timeout(Duration::from_secs(20), c.output()).await {
+        Ok(Ok(o)) => o,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut res = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(5, '\t');
+        let id = parts.next().unwrap_or("").trim().to_string();
+        let name = parts.next().unwrap_or("").trim().to_string();
+        let image = parts.next().unwrap_or("").trim().to_string();
+        let status = parts.next().unwrap_or("").trim().to_string();
+        let ports = parts.next().unwrap_or("").trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let low = format!("{} {}", name, image).to_lowercase();
+        if !(low.contains("mssql") || low.contains("sqlserver") || low.contains("sql-server")) {
+            continue;
+        }
+        if !status.to_lowercase().starts_with("up") {
+            continue;
+        }
+        let host_port = parse_container_host_port(&ports);
+        if host_port == 0 {
+            continue;
+        }
+        res.push(crate::model::DbInstance {
+            id: format!("{}:{}", rt, id),
+            kind: rt.to_string(),
+            runtime: rt.to_string(),
+            name: if name.is_empty() { id.clone() } else { name },
+            ip: crate::rpc::local_ip(),
+            container_id: id,
+            image,
+            host_port,
+            container_port: 1433,
+            running: true,
+            version: String::new(),
+            selectable: true,
+            note: String::new(),
+        });
+    }
+    res
+}
+
+#[cfg(windows)]
+async fn list_native_instances() -> Vec<crate::model::DbInstance> {
+    use std::process::Command as StdCommand;
+    // 运行中的 SQL Server 服务
+    let out = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "(Get-Service 'MSSQL*' | Where-Object {$_.Status -eq 'Running'}).Name"])
+        .creation_flags(0x08000000)
+        .output()
+        .await;
+    let services = match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+        Err(_) => return Vec::new(),
+    };
+    // 没有 sqlservr 进程时，直接判定无原生实例，不再读注册表
+    let proc_check = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "if (Get-Process sqlservr -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }"])
+        .creation_flags(0x08000000)
+        .output()
+        .await;
+    let has_proc = proc_check.ok().map(|o| String::from_utf8_lossy(&o.stdout).contains("yes")).unwrap_or(false);
+    if !has_proc {
+        return Vec::new();
+    }
+    let mut res = Vec::new();
+    for svc in services.lines().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let inst = svc.strip_prefix("MSSQL$").unwrap_or("MSSQLSERVER").to_string();
+        // 实例 ID
+        let reg = tokio::process::Command::new("reg")
+            .args(["query", r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL", "/v", &inst])
+            .creation_flags(0x08000000)
+            .output()
+            .await;
+        let iid = reg.ok().and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find(|l| l.contains("REG_SZ"))
+                .and_then(|l| l.split_whitespace().last().map(|s| s.to_string()))
+                .filter(|s| s.starts_with("MSSQL"))
+        }).unwrap_or_default();
+        if iid.is_empty() {
+            continue;
+        }
+        let base = format!(r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\{}\MSSQLServer", iid);
+        let tcp_key = format!(r"{}\SuperSocketNetLib\IPAll", base);
+        let port_reg = tokio::process::Command::new("reg")
+            .args(["query", &tcp_key, "/v", "TcpPort"])
+            .creation_flags(0x08000000)
+            .output()
+            .await;
+        let mut port: u16 = port_reg.ok().and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find(|l| l.contains("REG_SZ"))
+                .and_then(|l| l.split_whitespace().last())
+                .and_then(|s| s.parse().ok())
+        }).unwrap_or(0);
+        // SQL Express 等可能只配了动态端口，回退读 TcpDynamicPorts
+        if port == 0 {
+            let dyn_reg = tokio::process::Command::new("reg")
+                .args(["query", &tcp_key, "/v", "TcpDynamicPorts"])
+                .creation_flags(0x08000000)
+                .output()
+                .await;
+            port = dyn_reg.ok().and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .find(|l| l.contains("REG_SZ"))
+                    .and_then(|l| l.split_whitespace().last())
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|s| s.trim().parse().ok())
+            }).unwrap_or(0);
+        }
+        // 仍为 0 时，尝试常见端口 1433
+        if port == 0 {
+            port = 1433;
+        }
+        if port == 0 { continue; }
+        // 只保留运行中且端口可连的实例
+        if tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port)))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            res.push(crate::model::DbInstance {
+                id: format!("native:{}", inst),
+                kind: "native".into(),
+                runtime: String::new(),
+                name: inst,
+                ip: crate::rpc::local_ip(),
+                container_id: String::new(),
+                image: String::new(),
+                host_port: port,
+                container_port: port,
+                running: true,
+                version: String::new(),
+                selectable: true,
+                note: String::new(),
+            });
+        }
+    }
+    // 兜底：若未发现任何实例但 1433 可连，视为默认实例
+    if res.is_empty() {
+        if tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", 1433u16)))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            res.push(crate::model::DbInstance {
+                id: "native:MSSQLSERVER".into(),
+                kind: "native".into(),
+                runtime: String::new(),
+                name: "MSSQLSERVER".into(),
+                ip: crate::rpc::local_ip(),
+                container_id: String::new(),
+                image: String::new(),
+                host_port: 1433,
+                container_port: 1433,
+                running: true,
+                version: String::new(),
+                selectable: true,
+                note: String::new(),
+            });
+        }
+    }
+    res
+}
+
+#[cfg(not(windows))]
+async fn list_native_instances() -> Vec<crate::model::DbInstance> {
+    // Linux：仅当 mssql-server 服务 active 且端口可连时返回
+    let active = tokio::process::Command::new("systemctl")
+        .args(["is-active", "mssql-server"])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !active {
+        return Vec::new();
+    }
+    let port: u16 = std::env::var("MSSQL_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(1433);
+    if tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port)))
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+    {
+        vec![crate::model::DbInstance {
+            id: "native:mssql-server".into(),
+            kind: "native".into(),
+            runtime: String::new(),
+            name: "mssql-server".into(),
+            ip: crate::rpc::local_ip(),
+            container_id: String::new(),
+            image: String::new(),
+            host_port: port,
+            container_port: port,
+            running: true,
+            version: String::new(),
+            selectable: true,
+            note: String::new(),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+pub async fn list_db_instances() -> Vec<crate::model::DbInstance> {
+    // 容器实例优先，避免与宿主机 native 1433 重复
+    let mut out: Vec<crate::model::DbInstance> = Vec::new();
+    for rt in ["docker", "podman"] {
+        if command_exists(rt).await {
+            out.extend(list_container_instances(rt).await);
+        }
+    }
+    let native = list_native_instances().await;
+    for n in native {
+        if !out.iter().any(|x| x.host_port == n.host_port) {
+            out.push(n);
+        }
+    }
+    // 去重：同 host_port 只保留一条（容器优先）
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|x| seen.insert(x.host_port));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sqlcmd_resolver_prints() {
+        println!("resolved sqlcmd = {}", super::sqlcmd_path());
+    }
 }

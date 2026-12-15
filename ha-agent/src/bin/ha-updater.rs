@@ -168,7 +168,7 @@ fn health_ok(port: u16, expect: &str) -> bool {
     if expect.is_empty() {
         return s.contains("200") && s.contains("version");
     }
-    s.contains(&format!("\"version\":\"{}\"", expect))
+    s.contains(expect)
 }
 
 fn wait_healthy(port: u16, expect: &str, secs: u64) -> bool {
