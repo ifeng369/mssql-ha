@@ -36,9 +36,10 @@ jobs:
 
       # 2) console 前端 + NSIS 安装包
       - name: Build console web
+        working-directory: ha-console/web
         run: |
           npm ci
-          npm run build --workspace=ha-console/web 2>$null || (cd ha-console/web; npm ci; npm run build)
+          npm run build
       - uses: tauri-apps/tauri-action@v0
         with:
           projectPath: ha-console
