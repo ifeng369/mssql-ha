@@ -650,6 +650,14 @@ fn file_size(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
+fn file_epoch_sec(p: &Path) -> i64 {
+    std::fs::metadata(p).ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// 重新全量时清空旧日志链（旧序号与新链路不连续，保留会导致从节点还原失败）
 fn remove_all_logs(st: &AppState, port: u16, db: &str) {
     let dir = sync_dir(st, port, db);
@@ -844,8 +852,8 @@ async fn primary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
 }
 
 struct Manifest {
-    full: Option<(String, u64, u64)>,
-    logs: Vec<(String, u64, u64, u64)>,
+    full: Option<(String, u64, u64, i64)>,
+    logs: Vec<(String, u64, u64, u64, i64)>,
 }
 
 async fn fetch_manifest(ip: &str, agent_port: u16, db: &str, lead_port: u16) -> Result<Manifest, String> {
@@ -859,25 +867,31 @@ async fn fetch_manifest(ip: &str, agent_port: u16, db: &str, lead_port: u16) -> 
     let r = v.get("result").cloned().unwrap_or(v);
     let mut full = None;
     if let Some(f) = r.get("full").filter(|x| !x.is_null()) {
+        let age = f.get("ageSec").and_then(|x| x.as_u64()).unwrap_or(0);
+        let epoch = f.get("epoch").and_then(|x| x.as_i64()).filter(|e| *e > 0).unwrap_or_else(|| now() - age as i64);
         full = Some((
             f.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            f.get("ageSec").and_then(|x| x.as_u64()).unwrap_or(0),
+            age,
             f.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+            epoch,
         ));
     }
     let mut logs = Vec::new();
     for l in r.get("logs").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+        let age = l.get("ageSec").and_then(|x| x.as_u64()).unwrap_or(0);
+        let epoch = l.get("epoch").and_then(|x| x.as_i64()).filter(|e| *e > 0).unwrap_or_else(|| now() - age as i64);
         logs.push((
             l.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             l.get("seq").and_then(|x| x.as_u64()).unwrap_or(0),
-            l.get("ageSec").and_then(|x| x.as_u64()).unwrap_or(0),
+            age,
             l.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+            epoch,
         ));
     }
     Ok(Manifest { full, logs })
 }
 
-async fn download(ip: &str, agent_port: u16, db: &str, name: &str, dest: &Path, lead_port: u16) -> Result<(), String> {
+async fn download(ip: &str, agent_port: u16, db: &str, name: &str, dest: &Path, lead_port: u16, epoch: i64) -> Result<(), String> {
     let client = crate::security::https_builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
     let host = if ip == local_ip() { "127.0.0.1" } else { ip };
     let mut buf: Vec<u8> = Vec::new();
@@ -897,7 +911,14 @@ async fn download(ip: &str, agent_port: u16, db: &str, name: &str, dest: &Path, 
     }
     if buf.is_empty() { return Err(format!("下载 {} 得到空文件", name)); }
     if let Some(p) = dest.parent() { let _ = std::fs::create_dir_all(p); }
-    std::fs::write(dest, &buf).map_err(|e| format!("写入 {} 失败：{}", dest.display(), e))
+    std::fs::write(dest, &buf).map_err(|e| format!("写入 {} 失败：{}", dest.display(), e))?;
+    if epoch > 0 {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(epoch as u64);
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(dest) {
+            let _ = f.set_modified(t);
+        }
+    }
+    Ok(())
 }
 
 async fn moves_clause(st: &Arc<AppState>, port: u16, sql_path: &str) -> Result<String, String> {
@@ -953,14 +974,14 @@ async fn restore_log(st: &Arc<AppState>, port: u16, db: &str, sql_path: &str) ->
 async fn wait_apply_all(st: &Arc<AppState>, port: u16, ip: &str, agent_port: u16, lead_port: u16, db: &str, man: &Manifest) -> Result<(), String> {
     for _ in 0..30 {
         let seq = { let s = state_for(st, port).await; item_of(&s, db).seq };
-        let next = man.logs.iter().filter(|(_, s, _, _)| *s > seq).min_by_key(|(_, s, _, _)| *s).cloned();
-        let Some((name, nseq, age, _size)) = next else {
+        let next = man.logs.iter().filter(|(_, s, _, _, _)| *s > seq).min_by_key(|(_, s, _, _, _)| *s).cloned();
+        let Some((name, nseq, age, _size, epoch)) = next else {
             // 已追平：滞后归零（主库空闲不产新日志时不该一直虚增）
             mutate(st, port, |s| update_item(s, db, |x| { x.lag_sec = 0; x.lag_at_restore = 0; })).await;
             return Ok(());
         };
         let p = paths(st, port, db, &name).await?;
-        download(ip, agent_port, db, &name, &p.host, lead_port).await?;
+        download(ip, agent_port, db, &name, &p.host, lead_port, epoch).await?;
         publish_to_sql(port, &p).await?;
         restore_log(st, port, db, &p.sql).await?;
         let applied = now();
@@ -987,15 +1008,15 @@ async fn secondary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
             let man = fetch_manifest(&ip, agent_port, &db, lead_port).await?;
             let it = { let s = state_for(st, port).await; item_of(&s, &db) };
             let need_reseed = match &man.full {
-                Some((name, _, _)) => name != &it.full_file,
+                Some((name, _, _, _)) => name != &it.full_file,
                 None => it.full_file.is_empty(),
             };
             if need_reseed {
-                let Some((name, _age, _size)) = man.full.clone() else {
+                let Some((name, _age, _size, epoch)) = man.full.clone() else {
                     return Err("等待主节点全量备份".into());
                 };
                 let p = paths(st, port, &db, &name).await?;
-                download(&ip, agent_port, &db, &name, &p.host, lead_port).await?;
+                download(&ip, agent_port, &db, &name, &p.host, lead_port, epoch).await?;
                 publish_to_sql(port, &p).await?;
                 restore_full(st, port, &db, &p.sql).await?;
                 // 保留本节点副本（完整备份+日志）供备份目录/PITR 使用；新完整基线生效后清理旧链残留
@@ -1019,7 +1040,7 @@ async fn secondary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
             }
             // 日志链断了（从节点落后超过主节点保留的日志窗口，或旧状态残留）：请求主节点重新做全量基线
             let cur_seq = { let s = state_for(st, port).await; item_of(&s, &db).seq };
-            if let Some(next_seq) = man.logs.iter().map(|(_, seq, _, _)| *seq).filter(|s| *s > cur_seq).min() {
+            if let Some(next_seq) = man.logs.iter().map(|(_, seq, _, _, _)| *seq).filter(|s| *s > cur_seq).min() {
                 if next_seq > cur_seq + 1 {
                     let host = if ip == local_ip() { "127.0.0.1" } else { ip.as_str() };
                     let client = crate::security::https_builder().timeout(Duration::from_secs(5)).build().map_err(|e| e.to_string())?;
@@ -1139,7 +1160,7 @@ pub fn file_path(st: &AppState, port: u16, db: &str, name: &str) -> PathBuf {
 pub fn manifest(st: &AppState, db: &str, port: u16) -> Value {
     let dir = sync_dir(st, port, db);
     let mut fulls: Vec<(u64, String, u64)> = Vec::new();
-    let mut logs: Vec<(u64, String, u64, u64)> = Vec::new();
+    let mut logs: Vec<(u64, String, u64, u64, i64)> = Vec::new();
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let p = e.path();
@@ -1149,16 +1170,20 @@ pub fn manifest(st: &AppState, db: &str, port: u16) -> Value {
             fulls.push((t, name, size));
         } else if name.starts_with("log_") && name.ends_with(".trn") {
             let seq: u64 = name.trim_start_matches("log_").trim_end_matches(".trn").parse().unwrap_or(0);
-            logs.push((seq, name, file_age_sec(&p), size));
+            let epoch = file_epoch_sec(&p);
+            let age = (now() - epoch).max(0) as u64;
+            logs.push((seq, name, age, size, epoch));
         }
     }
     fulls.sort_by_key(|(t, _, _)| *t);
-    logs.sort_by_key(|(s, _, _, _)| *s);
+    logs.sort_by_key(|(s, _, _, _, _)| *s);
     let full = fulls.last().map(|(t, name, size)| {
         let age = now() - *t as i64;
-        json!({"name": name, "size": size, "ageSec": age.max(0) as u64})
+        json!({"name": name, "size": size, "ageSec": age.max(0) as u64, "epoch": t})
     });
-    let logs_json: Vec<Value> = logs.iter().map(|(seq, name, age, size)| json!({"seq": seq, "name": name, "ageSec": age, "size": size})).collect();
+    let logs_json: Vec<Value> = logs.iter().map(|(seq, name, age, size, epoch)| {
+        json!({"seq": seq, "name": name, "ageSec": age, "size": size, "epoch": epoch})
+    }).collect();
     let meta = load_meta(st);
     json!({
         "db": db,

@@ -31,8 +31,6 @@ pub fn is_public_method(m: &str) -> bool {
             | "cluster.scanJoinable"
             | "cluster.auth"
             | "cluster.create"
-            | "cluster.join"
-            | "cluster.accept"
             | "cluster.verifySelf"
             | "cluster.verifyNode"
     )
@@ -102,9 +100,7 @@ pub fn token_ok(expected: &str, provided: &str) -> bool {
 
 /// 把日志/异常文本里 `key=value` 形式的口令字段掩码。约定式脱敏，覆盖常见字段名。
 pub fn redact(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let mut out = text.to_string();
-    for key in [
+    const KEYS: [&str; 10] = [
         "password",
         "sapassword",
         "sa_password",
@@ -114,21 +110,34 @@ pub fn redact(text: &str) -> String {
         "passwordhash",
         "authorization",
         "pwd",
-    ] {
-        let mut from = 0usize;
-        loop {
-            let Some(pos) = lower[from..].find(&format!("{}=", key)) else { break; };
-            let start = from + pos + key.len() + 1;
-            let rest = &out[start..];
-            let end = rest
-                .find(|c: char| c.is_whitespace() || c == ',' || c == '}' || c == '"' || c == '\'')
-                .unwrap_or(rest.len());
-            if end > 0 {
-                out.replace_range(start..start + end, "***");
+        "bearer",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0usize;
+    while from < text.len() {
+        let mut hit: Option<(usize, usize)> = None;
+        for key in KEYS {
+            if let Some(rel) = lower[from..].find(&format!("{}=", key)) {
+                let pos = from + rel;
+                if hit.map(|(p, _)| pos < p).unwrap_or(true) {
+                    hit = Some((pos, key.len()));
+                }
             }
-            from = start + 3;
-            if from >= out.len() { break; }
         }
+        let Some((pos, klen)) = hit else {
+            out.push_str(&text[from..]);
+            break;
+        };
+        out.push_str(&text[from..pos]);
+        let val_start = pos + klen + 1;
+        out.push_str(&text[pos..val_start]);
+        let rest = &text[val_start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == ',' || c == '}' || c == '"' || c == '\'')
+            .unwrap_or(rest.len());
+        out.push_str("***");
+        from = val_start + end;
     }
     out
 }
@@ -211,8 +220,12 @@ const PUBLISH_PUBKEY: [u8; 32] = [
 
 /// 验证文件签名。sig_hex 为空 → Ok(false) 表示“无签名”（调用方按策略放行+告警）。
 pub fn verify_signature(file: &Path, sig_hex: &str) -> Result<bool, String> {
-    if sig_hex.trim().is_empty() {
+    let sig_hex = sig_hex.trim();
+    if sig_hex.is_empty() {
         return Ok(false);
+    }
+    if sig_hex.len() != 128 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("签名长度或格式非法（应为 128 位十六进制）".into());
     }
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     let sig_bytes: Vec<u8> = (0..sig_hex.len())
@@ -477,4 +490,27 @@ pub fn tls_client_config(dir: &Path) -> rustls::ClientConfig {
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_multiple_secrets_without_panicking() {
+        let s = redact("password=secret token=abc, note=ok ha_password=longer-value");
+        assert!(s.contains("password=***"));
+        assert!(s.contains("token=***"));
+        assert!(s.contains("note=ok"));
+        assert!(s.contains("ha_password=***"));
+        assert!(!s.contains("secret") && !s.contains("longer-value"));
+    }
+
+    #[test]
+    fn signature_rejects_bad_hex_without_panicking() {
+        let p = std::path::Path::new("not-read-for-invalid-signature");
+        assert!(verify_signature(p, "abc").is_err());
+        assert!(verify_signature(p, "zz").is_err());
+        assert_eq!(verify_signature(p, "").unwrap(), false);
+    }
 }

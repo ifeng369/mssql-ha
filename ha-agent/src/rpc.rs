@@ -317,11 +317,15 @@ async fn rpc_handler(
 
     if audited {
         let actor = headers.get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()).unwrap_or("anonymous");
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.strip_prefix("Bearer ").unwrap_or(v).trim())
+            .filter(|v| !v.is_empty())
+            .map(|v| format!("token:{}", &crate::util::sha256_hex(v)[..12]))
+            .unwrap_or_else(|| "anonymous".to_string());
         let ok = res.is_ok();
         crate::security::audit_append(
             &st.data_dir, &method,
-            &crate::security::redact(actor),
+            &actor,
             &crate::security::redact(&peer_ip),
             if ok { "ok" } else { "denied/error" },
         );
@@ -1208,6 +1212,7 @@ async fn push_cluster_state(st: &Arc<AppState>) {
         "vipGateway": c.vip_gateway,
         "syncDbs": meta.sync_dbs,
         "logSec": meta.log_sec,
+        "logSecByDb": meta.log_sec_by_db,
     });
     let peers: Vec<(String, u16)> = c.nodes.iter().filter(|n| n.ip != local_ip()).map(|n| (n.ip.clone(), n.agent_port.max(18630))).collect();
     let mut handles = Vec::new();
@@ -1406,9 +1411,12 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &st
                 meta.sync_db = meta.sync_dbs.first().cloned().unwrap_or_default();
             }
             if let Some(v) = params.get("logSec").and_then(|x| x.as_u64()) { if v > 0 { meta.log_sec = v; } }
+            if let Some(v) = params.get("logSecByDb").and_then(|x| x.as_object()) {
+                meta.log_sec_by_db = v.iter().filter_map(|(k, val)| val.as_u64().map(|n| (k.clone(), n.clamp(1, 300)))).collect();
+            }
             let snap = st.cluster.read().await.clone();
             persist_meta(st, &snap, &meta.password_hash);
-            if !meta.sync_dbs.is_empty() {
+            if !meta.sync_dbs.is_empty() || !meta.log_sec_by_db.is_empty() {
                 // persist_meta 会保留旧的 sync_dbs，这里重新写入最新值
                 save_meta(st, &meta);
             }
@@ -1654,6 +1662,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &st
                         "haAdminPassword": admin_pw,
                         "syncDbs": self_meta.sync_dbs,
                         "logSec": self_meta.log_sec,
+                        "logSecByDb": self_meta.log_sec_by_db,
                         "vipRw": self_c.vip_rw,
                         "vipRo": self_c.vip_ro,
                         "vipMask": self_c.vip_mask,
@@ -1785,6 +1794,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &st
                 m.sync_db = m.sync_dbs.first().cloned().unwrap_or_default();
             }
             if let Some(v) = params.get("logSec").and_then(|x| x.as_u64()) { if v > 0 { m.log_sec = v; } }
+            if let Some(v) = params.get("logSecByDb").and_then(|x| x.as_object()) {
+                m.log_sec_by_db = v.iter().filter_map(|(k, val)| val.as_u64().map(|n| (k.clone(), n.clamp(1, 300)))).collect();
+            }
             save_meta(st, &m);
             *st.ha_sys.write().await = ha_sys_pw;
             *st.ha_admin_pw.write().await = ha_admin_pw;
