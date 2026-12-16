@@ -69,67 +69,63 @@ function log(s: string) {
   relayLog.value = [...relayLog.value, `${hh}:${mm}:${ss} ${s}`];
 }
 
-/** 控制台下载一次 → 内网逐节点分发（无外网节点靠中转）：hub 负责下载，中转站只做 read/push/apply */
+/** 控制端联网下载一次并校验 → 分片分发给所有 Agent（Agent 全程被动接收，不主动访问更新源） */
 async function relayAll() {
   if (!check.value?.agent || !check.value?.updater) { MessagePlugin.warning('请先检查更新，拿到 agent/updater 更新包信息'); return; }
-  if (!state.selectedIp) { MessagePlugin.warning('请先到入口选定集群'); return; }
-  const hub = state.selectedIp;
   const agent = check.value.agent;
   const updater = check.value.updater;
   const latest = check.value.latest;
   const targets = nodes.value.filter((n) => n.online);
   if (!targets.length) { MessagePlugin.warning('暂无在线节点'); return; }
+  const safeName = (n: string) => n.replace(/[^A-Za-z0-9-_]/g, '-');
   relayBusy.value = true;
   relayLog.value = [];
   updatedNodes.value = new Set();
   try {
-    // 1. hub 下载双包（已存在且 SHA 对上会自动复用）
-    await api.setTarget(hub);
-    log(`hub(${hub}) 下载 agent 包…`);
-    const dlA = await api.updateDownload(agent.url, agent.name, agent.sha256, agent.size);
-    log(`hub(${hub}) 下载 updater 包…`);
-    const dlU = await api.updateDownload(updater.url, updater.name, updater.sha256, updater.size);
-    // 2. 一次性读入内存（包约数 MB，1MB 分片循环读完）
+    log('控制端联网下载 agent 更新包并校验 SHA256…');
+    const dlA = await api.updateFetch(agent.url, safeName(agent.name), agent.sha256);
+    log(`控制端下载 agent 包完成（${dlA.size} 字节）`);
+    log('控制端联网下载 updater 更新包并校验 SHA256…');
+    const dlU = await api.updateFetch(updater.url, safeName(updater.name), updater.sha256);
+    log(`控制端下载 updater 包完成（${dlU.size} 字节）`);
     async function readAll(file: string): Promise<string[]> {
       const chunks: string[] = [];
       let offset = 0;
       for (;;) {
-        const r = await api.updateRead(file, offset, 1 << 20);
+        const r = await api.updateReadLocal(file, offset, 1 << 20);
         if (r.base64) chunks.push(r.base64);
         offset += 1 << 20;
         if (r.eof) break;
       }
       return chunks;
     }
-    log('读取 hub 更新包到内存…');
+    log('读取控制端缓存的更新包分片…');
     const agentChunks = await readAll(dlA.file);
     const updaterChunks = await readAll(dlU.file);
-    // 3. 逐节点分发：先远端，最后 hub 自己（hub apply 后连接即断，故殿后）
-    const hubFirst = targets.filter((n) => n.ip !== hub);
-    const hubSelf = targets.filter((n) => n.ip === hub);
-    for (const n of [...hubFirst, ...hubSelf]) {
+    const selHost = (state.selectedIp || '').split(':')[0];
+    // 当前选中目标对应的节点最后应用，避免其重启影响后续分发
+    const order = [...targets].sort((a, b) => Number(a.ip === selHost) - Number(b.ip === selHost));
+    for (const n of order) {
+      const target = `${n.ip}:${n.agentPort || 18630}`;
       try {
-        await api.setTarget(n.ip);
-        // agent 包分片
+        await api.setTarget(target);
         for (let i = 0; i < agentChunks.length; i++) {
-          await api.updatePush(agent.name.replace(/[^A-Za-z0-9-_]/g, '-'), i, agentChunks.length, agentChunks[i]);
+          await api.updatePush(safeName(agent.name), i, agentChunks.length, agentChunks[i]);
         }
         const stA = await api.updateStatus();
-        // updater 包分片
         for (let i = 0; i < updaterChunks.length; i++) {
-          await api.updatePush(updater.name.replace(/[^A-Za-z0-9-_]/g, '-'), i, updaterChunks.length, updaterChunks[i]);
+          await api.updatePush(safeName(updater.name), i, updaterChunks.length, updaterChunks[i]);
         }
         const stU = await api.updateStatus();
-        // apply：远端 agent 随即退出，RPC 断开属正常，直接记移交成功
         await api.updateApply(stA.file, agent.sha256, latest, stU.file, updater.sha256).catch(() => null);
-        log(`节点 ${n.ip} 已移交升级程序（目标 ${latest}），稍后在节点列表确认版本`);
+        log(`节点 ${target} 已被动接收并移交升级程序（目标 ${latest}），稍后在节点列表确认版本`);
         updatedNodes.value = new Set([...updatedNodes.value, n.id]);
       } catch (e) {
-        log(`节点 ${n.ip} 分发失败：${e instanceof Error ? e.message : String(e)}`);
+        log(`节点 ${target} 分发失败：${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    try { await api.setTarget(hub); } catch { /* hub 正在重启时切不回去，属正常 */ }
-    log('分发结束：hub 已最后应用更新，管理目标 agent 重启中，稍后自动恢复');
+    if (state.selectedIp) { try { await api.setTarget(state.selectedIp); } catch { /* 选中节点重启中 */ } }
+    log('分发结束：更新由控制端下载校验，各 Agent 被动应用');
     MessagePlugin.success('分发完成，各节点升级程序接管中');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
@@ -173,7 +169,7 @@ async function relayAll() {
       </div>
       <p class="muted">控制台下载一次，内网逐节点中转；无外网节点同样可达。当前共 {{ nodes.length }} 节点。</p>
       <t-table
-        :data="nodes" row-key="id" size="small"
+        :data="nodes" row-key="id" size="small" style="font-size:12px"
         :columns="[
           { title: '节点', colKey: 'ip' },
           { title: '主机', colKey: 'hostname' },
@@ -198,4 +194,5 @@ async function relayAll() {
 .upd-line{font-size:13px;margin:8px 0;color:#2f54eb}
 .btn-row{display:flex;gap:10px;margin-top:10px}
 .relay-log{margin-top:10px;max-height:220px;overflow:auto;background:#f4f6fb;border-radius:8px;padding:10px 12px;font-size:12px;color:#333;line-height:1.7}
+:deep(.t-table){font-size:12px}
 </style>

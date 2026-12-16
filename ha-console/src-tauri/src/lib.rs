@@ -1,9 +1,13 @@
+mod security;
+
 use serde_json::Value;
 use std::sync::Mutex;
 use tauri::Manager;
 
 // 当前管理的 agent 目标（控制台入口选定后切换；控制端与 agent 独立部署，启动时无默认目标）
 struct AgentTarget(Mutex<String>);
+// 当前集群 RPC token（cluster.auth 成功后写入，随所有 RPC 以 Bearer 发送）
+struct AgentToken(Mutex<String>);
 
 fn target_of(app: &tauri::AppHandle) -> Option<String> {
     app.state::<AgentTarget>().0.lock().ok().map(|t| t.clone()).filter(|t| !t.is_empty())
@@ -35,39 +39,50 @@ fn parse_target(raw: &str) -> Result<(String, u16), String> {
 async fn set_agent_target(app: tauri::AppHandle, ip: String) -> Result<String, String> {
     // 仅允许 host[:port] 字符，防 SSRF 到 unix socket 之类；端口缺省 18630
     let (host, port) = parse_target(&ip)?;
-    let url = format!("http://{}:{}/rpc", host, port);
+    let url = format!("https://{}:{}/rpc", host, port);
     *app.state::<AgentTarget>().0.lock().map_err(|_| "state locked".to_string())? = url.clone();
     Ok(url)
 }
 
 #[tauri::command]
-async fn rpc(app: tauri::AppHandle, method: String, params: Value) -> Result<Value, String> {    // 转发到当前选定的 agent（入口选集群后切换），控制台本身不存业务状态
-    let url = match target_of(&app) {
-        Some(u) => u,
-        None => {
-            // 冷启动：尚未选定目标时，仅允许带地址的 cluster.probe 直连（手动添加第一个节点就靠它）
-            if method == "cluster.probe" {
-                let raw = params.get("ip").and_then(|v| v.as_str()).unwrap_or("");
-                if raw.trim().is_empty() {
-                    return Err("未选择管理目标，请先在选集群页添加节点".into());
-                }
-                let (host, port) = parse_target(raw)?;
-                format!("http://{}:{}/rpc", host, port)
-            } else {
-                return Err("未选择管理目标，请先在选集群页添加节点并进入".into());
-            }
+async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Option<String>) -> Result<Value, String> {    // 转发到当前选定的 agent（入口选集群后切换），控制台本身不存业务状态
+    let url = if method == "cluster.probe" {
+        // 探测目标由参数 ip 决定，直接向该地址发请求，不依赖当前选定/本地 agent
+        let raw = params.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+        if raw.trim().is_empty() {
+            return Err("缺少探测目标地址".into());
+        }
+        let (host, port) = parse_target(raw)?;
+        format!("https://{}:{}/rpc", host, port)
+    } else if let Some(t) = target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let (host, port) = parse_target(t)?;
+        format!("https://{}:{}/rpc", host, port)
+    } else {
+        match target_of(&app) {
+            Some(u) => u,
+            None => return Err("未选择管理目标，请先在选集群页添加节点并进入".into()),
         }
     };
-    let client = reqwest::Client::new();
-    let resp = client
+    let token = app.state::<AgentToken>().0.lock().ok().map(|t| t.clone()).unwrap_or_default();
+    let client = security::https_client(std::time::Duration::from_secs(30)).map_err(|e| e)?;
+    let mut req = client
         .post(url)
-        .json(&serde_json::json!({ "method": method, "params": params }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .json(&serde_json::json!({ "method": method, "params": params }));
+    if !token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", token));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
         return Err(err.to_string());
+    }
+    // cluster.auth 成功后保存 token，供后续所有 RPC 使用
+    if method == "cluster.auth" && v.get("ok") == Some(&serde_json::json!(true)) {
+        if let Some(t) = v.get("token").and_then(|t| t.as_str()) {
+            if let Ok(mut slot) = app.state::<AgentToken>().0.lock() {
+                *slot = t.to_string();
+            }
+        }
     }
     Ok(v)
 }
@@ -80,6 +95,92 @@ fn window_minimize(win: tauri::Window) -> Result<(), String> {
 #[tauri::command]
 fn window_close(win: tauri::Window) -> Result<(), String> {
     win.close().map_err(|e| e.to_string())
+}
+
+fn b64_encode_bytes(input: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 2 < input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(T[(n >> 18) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+        out.push(T[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(T[(n >> 18) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push('='); out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(T[(n >> 18) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn update_cache_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("mssqlha-console-update-cache")
+}
+
+/// 控制端联网下载更新包（Agent 不主动访问更新源），校验 SHA256 后缓存到控制端临时目录
+#[tauri::command]
+async fn update_fetch(url: String, name: String, sha256: String) -> Result<Value, String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return Err("更新地址非法".into()); }
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") || name.len() > 128 {
+        return Err("更新包文件名非法".into());
+    }
+    let dir = update_cache_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
+    let target = dir.join(&name);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build().map_err(|e| e.to_string())?;
+    let resp = client.get(&url).header("User-Agent", "MssqlHA-console").send().await
+        .map_err(|e| format!("下载更新包失败：{e}"))?;
+    let mut resp = resp.error_for_status().map_err(|e| format!("下载更新包失败：{e}"))?;
+    let mut file = tokio::fs::File::create(&target).await.map_err(|e| format!("创建更新包文件失败：{e}"))?;
+    use tokio::io::AsyncWriteExt;
+    loop {
+        match resp.chunk().await.map_err(|e| format!("下载中断：{e}"))? {
+            Some(c) => file.write_all(&c).await.map_err(|e| format!("写入更新包失败：{e}"))?,
+            None => break,
+        }
+    }
+    file.flush().await.ok();
+    drop(file);
+    let bytes = std::fs::read(&target).map_err(|e| format!("读取更新包失败：{e}"))?;
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let digest = format!("{:x}", h.finalize());
+    if !sha256.trim().is_empty() && !digest.eq_ignore_ascii_case(sha256.trim()) {
+        let _ = std::fs::remove_file(&target);
+        return Err("更新包 SHA256 校验失败".into());
+    }
+    Ok(serde_json::json!({ "file": target.to_string_lossy(), "name": name, "size": bytes.len(), "sha256": digest }))
+}
+
+/// 读取控制端缓存更新包分片，供控制端向所有 Agent 被动分发
+#[tauri::command]
+fn update_read_local(file: String, offset: u64, len: u64) -> Result<Value, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let root = update_cache_dir().canonicalize().map_err(|e| format!("更新缓存目录不可用：{e}"))?;
+    let path = std::path::PathBuf::from(&file).canonicalize().map_err(|e| format!("更新包不存在：{e}"))?;
+    if !path.starts_with(&root) { return Err("非法更新包路径".into()); }
+    let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let total = f.metadata().map(|m| m.len()).unwrap_or(0);
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; len.min(2 * 1024 * 1024) as usize];
+    let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    Ok(serde_json::json!({ "base64": b64_encode_bytes(&buf), "eof": offset + n as u64 >= total, "size": total }))
 }
 
 /// 管理端自更新：下载更新包 → 验 SHA → 脱离本进程拉起安装器 → 直接退出。
@@ -254,6 +355,7 @@ async fn cached_self_net() -> (Vec<String>, Vec<(std::net::Ipv4Addr, u8)>) {
 async fn broadcast_collect(
     subnets: &[(std::net::Ipv4Addr, u8)],
     self_ips: &[String],
+    magic: &[u8],
 ) -> Vec<Value> {
     use std::net::Ipv4Addr;
     let mut out: Vec<Value> = Vec::new();
@@ -263,7 +365,7 @@ async fn broadcast_collect(
     }
     for (ip, plen) in subnets {
         let bcast = directed_broadcast(*ip, *plen);
-        let _ = sock.send_to(b"MSSQLHA_DISCOVER/1 scan", (bcast, 18631u16)).await;
+        let _ = sock.send_to(magic, (bcast, 18631u16)).await;
     }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1000);
     let mut seen = std::collections::HashSet::new();
@@ -282,9 +384,14 @@ async fn broadcast_collect(
                 if v.get("proto").and_then(|x| x.as_str()) != Some("mssqlha-discover/1") {
                     continue; // 非本协议回包忽略
                 }
-                let rip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let rport = v.get("port").and_then(|x| x.as_u64()).unwrap_or(18630) as u16;
-                let rfp = v.get("fp").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                // 发现载荷为 AES-GCM 加密（明文 JSON 只在 agent 内存里构造）
+                let d = match v.get("enc").and_then(|x| x.as_str()).and_then(security::discover_decrypt) {
+                    Some(d) => d,
+                    None => continue,
+                };
+                let rip = d.get("ip").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let rport = d.get("port").and_then(|x| x.as_u64()).unwrap_or(18630) as u16;
+                let rfp = d.get("fp").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 // 同一 agent 经多网卡/多子网广播会回多包：按 (fp,port) 去重，无 fp 才回落 (ip,port)
                 let dkey = if rfp.is_empty() { format!("ip:{}", rip) } else { format!("fp:{}", rfp) };
                 if rip.is_empty() || rip.parse::<Ipv4Addr>().is_err() || !seen.insert((dkey, rport)) {
@@ -294,11 +401,17 @@ async fn broadcast_collect(
                 out.push(serde_json::json!({
                     "ip": ip,
                     "fp": rfp,
-                    "clusterName": v.get("clusterName").and_then(|x| x.as_str()).unwrap_or(""),
-                    "hasPassword": v.get("hasPassword").and_then(|x| x.as_bool()).unwrap_or(false),
-                    "phase": v.get("phase").and_then(|x| x.as_str()).unwrap_or(""),
-                    "nodeCount": v.get("nodeCount").and_then(|x| x.as_u64()).unwrap_or(0),
-                    "factory": v.get("factory").and_then(|x| x.as_bool()).unwrap_or(false),
+                    "clusterId": d.get("clusterId").and_then(|x| x.as_str()).unwrap_or(""),
+                    "clusterName": d.get("clusterName").and_then(|x| x.as_str()).unwrap_or(""),
+                    "vip": d.get("vip").and_then(|x| x.as_str()).unwrap_or(""),
+                    "vipRo": d.get("vipRo").and_then(|x| x.as_str()).unwrap_or(""),
+                    "identity": d.get("identity").and_then(|x| x.as_str()).unwrap_or("node"),
+                    "agentPort": d.get("agentPort").and_then(|x| x.as_u64()).unwrap_or(rport as u64),
+                    "instances": d.get("instances").cloned().unwrap_or(serde_json::json!([])),
+                    "hasPassword": d.get("hasPassword").and_then(|x| x.as_bool()).unwrap_or(false),
+                    "phase": d.get("phase").and_then(|x| x.as_str()).unwrap_or(""),
+                    "nodeCount": d.get("nodeCount").and_then(|x| x.as_u64()).unwrap_or(0),
+                    "factory": d.get("factory").and_then(|x| x.as_bool()).unwrap_or(false),
                     "isSelf": self_ips.iter().any(|s| s == &rip),
                 }));
             }
@@ -339,15 +452,16 @@ fn mdns_collect() -> Vec<Value> {
                     continue;
                 }
                 let g = |k: &str| info.get_property_val_str(k).unwrap_or("");
+                let d = security::discover_decrypt(g("e")).unwrap_or(serde_json::json!({}));
                 v.push(serde_json::json!({
                     "rip": rip,
                     "rport": info.get_port(),
-                    "fp": g("fp"),
-                    "clusterName": g("cn"),
-                    "hasPassword": g("pw") == "1",
-                    "phase": g("ph"),
-                    "nodeCount": g("nn").parse::<u64>().unwrap_or(0),
-                    "factory": g("fac") == "1",
+                    "fp": d.get("fp").and_then(|x| x.as_str()).unwrap_or(""),
+                    "clusterName": d.get("cn").and_then(|x| x.as_str()).unwrap_or(""),
+                    "hasPassword": d.get("pw") == Some(&serde_json::json!("1")),
+                    "phase": d.get("ph").and_then(|x| x.as_str()).unwrap_or(""),
+                    "nodeCount": d.get("nn").and_then(|x| x.as_u64()).unwrap_or(0),
+                    "factory": d.get("fac") == Some(&serde_json::json!("1")),
                 }));
             }
             Ok(_) => continue, // 忽略 SearchStarted / ServiceFound 等中间事件，继续等 ServiceResolved
@@ -374,7 +488,7 @@ async fn scan_online() -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     // 广播收包 + mDNS 浏览并发跑，总耗时取两者最大（约 2s）
     let (mut out, mdns_found): (Vec<Value>, Vec<Value>) = tokio::join!(
-        broadcast_collect(&subnets, &self_ips),
+        broadcast_collect(&subnets, &self_ips, b"MSSQLHA_DISCOVER/1 scan"),
         async { tokio::task::spawn_blocking(mdns_collect).await.unwrap_or_default() }
     );
     eprintln!("[scan_online] broadcast+mdns done: {}ms", t0.elapsed().as_millis());
@@ -484,10 +598,48 @@ async fn scan_online() -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// 控制端独立扫描局域网内已有集群（不依赖本机 agent）：发 CLUSTER 广播，已入集群节点应答
+#[tauri::command]
+async fn scan_clusters() -> Result<Value, String> {
+    let (self_ips, subnets) = cached_self_net().await;
+    if subnets.is_empty() {
+        return Err("未找到本机局域网地址，无法扫描".into());
+    }
+    let out = broadcast_collect(&subnets, &self_ips, b"MSSQLHA_CLUSTER/1 scan").await;
+    // 发现包只带节点真实 IP，VIP 不在其中：按节点上报的 vip 合成「集群 VIP」条目，便于登录页直连 VIP
+    let mut vip_briefs: Vec<Value> = Vec::new();
+    for b in out.iter() {
+        let vip = b.get("vip").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if vip.is_empty() { continue; }
+        if vip_briefs.iter().any(|x| x.get("ip").and_then(|v| v.as_str()) == Some(vip.as_str())) { continue; }
+        let mut nb = b.clone();
+        nb["identity"] = Value::String("cluster_vip".into());
+        nb["ip"] = Value::String(vip.clone());
+        nb["vip"] = Value::String(vip.clone());
+        nb["vipRw"] = Value::String(vip);
+        nb["agentPort"] = serde_json::json!(18630);
+        vip_briefs.push(nb);
+    }
+    let mut all = out;
+    all.extend(vip_briefs);
+    Ok(Value::Array(all))
+}
+
+/// 当前集群发现未加入实例：带集群 ID 查询，仅同集群设备应答（其他集群不暴露）
+#[tauri::command]
+async fn scan_joinable(cluster_id: String) -> Result<Value, String> {
+    let (self_ips, subnets) = cached_self_net().await;
+    if subnets.is_empty() { return Ok(Value::Array(vec![])); }
+    let magic = format!("MSSQLHA_JOINABLE/1 {}", cluster_id.trim());
+    let out = broadcast_collect(&subnets, &self_ips, magic.as_bytes()).await;
+    Ok(Value::Array(out))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AgentTarget(Mutex::new(String::new())))
-        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, update_console, window_minimize, window_close])
+        .manage(AgentToken(Mutex::new(String::new())))
+        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, scan_clusters, scan_joinable, update_console, update_fetch, update_read_local, window_minimize, window_close])
         .run(tauri::generate_context!())
         .expect("tauri run failed");
 }

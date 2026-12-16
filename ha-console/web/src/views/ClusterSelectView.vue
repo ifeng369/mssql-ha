@@ -32,33 +32,60 @@ const nameInput = ref<any>(null);
 const drafts = ref<DraftCluster[]>(loadDrafts());
 
 function briefKey(b: ClusterBrief): string {
-  return b.vip || b.ip;
+  return b.identity === 'cluster_vip' ? `vip:${b.vip || b.ip}` : `node:${b.ip}:${b.agentPort || 18630}`;
+}
+function isVipBrief(b: ClusterBrief): boolean {
+  return b.identity === 'cluster_vip';
+}
+/** 控制端实际连接目标：VIP 固定 18630；节点直连使用 agent 上报的 agentPort */
+function targetAddr(b: ClusterBrief): string {
+  const raw = b.ip.trim();
+  if (isVipBrief(b)) return raw.includes(':') ? raw : (b.vip ? `${b.vip}:18630` : raw);
+  if (raw.includes(':')) return raw;
+  return `${raw}:${b.agentPort || 18630}`;
 }
 function mergeBrief(b: ClusterBrief) {
-  // 同一集群可能经 VIP 与节点地址各探到一次：先按 clusterId 归并，再按地址兜底
+  // 同一集群可能经 VIP 与节点地址各探到一次：优先保留 VIP 身份条目
   const i = found.value.findIndex((x) =>
     (!!b.clusterId && x.clusterId === b.clusterId) || briefKey(x) === briefKey(b) || x.ip === b.ip);
-  if (i >= 0) found.value[i] = b; else found.value = [...found.value, b];
+  if (i >= 0) {
+    const prev = found.value[i];
+    if (isVipBrief(prev) && !isVipBrief(b)) return;
+    if (!isVipBrief(prev) && isVipBrief(b)) { found.value[i] = b; return; }
+    found.value[i] = b;
+  } else found.value = [...found.value, b];
 }
 
 /** 扫描集群：已知集群的 VIP 优先，回落到节点地址；扫不到就展示新建集群表单 */
 async function scanVip() {
   scanning.value = true;
   try {
+    found.value = [];
+    // 控制端直接走局域网广播发现已有集群，不依赖本机 agent / 本地已知列表
+    const discoveredVips = new Set<string>();
+    try {
+      const list = await api.scanClusters();
+      for (const b of list ?? []) {
+        if (b.factory) continue;
+        mergeBrief({ ...b, identity: b.identity || 'node', agentPort: b.agentPort || 18630 });
+        if (b.vip) discoveredVips.add(b.vip);
+      }
+    } catch { /* 控制端无局域网地址或广播不可用时继续探测已知地址 */ }
     const candidates = new Set<string>();
+    // 扫描到的集群 VIP 固定经 18630 探测，用于区分“集群 VIP / 节点”身份
+    for (const v of discoveredVips) candidates.add(`${v}:18630`);
     for (const k of loadKnown()) {
-      if (k.vip) candidates.add(k.vip);
-      if (k.ip) candidates.add(k.ip);
+      if (k.vip) candidates.add(`${k.vip}:18630`);
+      if (k.ip) candidates.add(k.ip.includes(':') ? k.ip : `${k.ip}:18630`);
     }
     const addrs = [...candidates];
     const res = await Promise.allSettled(addrs.map((a) => api.probe(a)));
-    found.value = [];
     for (const r of res) {
-      if (r.status === 'fulfilled') mergeBrief(r.value);
+      if (r.status === 'fulfilled' && !r.value.factory) mergeBrief(r.value);
     }
     if (!found.value.length) {
       // 未扫描到不自动进表单，留在列表页由用户选「新建集群」或按地址连接
-    } else if (found.value.length === 1 && !found.value[0].factory) {
+    } else if (found.value.length === 1) {
       pick(found.value[0]);
     }
   } finally {
@@ -70,7 +97,7 @@ async function scanVip() {
 /** 手动输入 VIP/节点地址连接 */
 async function connectManual() {
   const raw = vipInput.value.trim();
-  if (!raw) { MessagePlugin.warning('请输入集群 VIP 或节点地址'); return; }
+  if (!raw) { MessagePlugin.warning('请输入集群 VIP 或节点地址（host[:port]）'); return; }
   scanning.value = true;
   try {
     const b = await api.probe(raw);
@@ -101,18 +128,19 @@ function pick(b: ClusterBrief) {
 }
 
 async function doEnter() {
+  if (busy.value) return;
   const t = target.value;
   if (!t) return;
   if (t.hasPassword && !password.value) { MessagePlugin.warning('请输入集群密码'); return; }
   busy.value = true;
-  entering.value = t.vip || t.ip;
+  const addr = targetAddr(t);
+  entering.value = addr;
   try {
-    await api.setTarget(t.ip);
+    await api.setTarget(addr);
     await api.auth(password.value, '');
-    saveKnown(t.ip, t.clusterName || t.ip, t.vip || '');
+    saveKnown(addr, t.clusterName || addr, t.vip || '');
     mode.value = 'list';
-    await enterCluster(t.ip, t.clusterName || t.ip, password.value);
-    MessagePlugin.success(`已进入集群「${state.selectedName}」`);
+    await enterCluster(addr, t.clusterName || addr, password.value);
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -178,13 +206,15 @@ onMounted(() => { void scanVip(); });
         </div>
       </div>
 
-      <div class="gate-body">
+      <div class="gate-body" :class="{ 'form-mode': mode === 'enter' || mode === 'create' }">
         <!-- 进入已有集群：按 VIP/地址 -->
         <div v-if="mode === 'enter' && target" class="form-screen">
         <div class="form-back"><t-link theme="primary" hover="color" @click="backToList">返回</t-link></div>
         <div class="form-title">进入集群</div>
-        <div class="form-ip">{{ target.clusterName || '未命名集群' }}<template v-if="target.vip"> · VIP {{ target.vip }}</template> · {{ target.ip }}</div>
-        <t-input ref="pwdInput" v-model="password" type="password" placeholder="请输入集群密码后进入" class="form-field" @enter="doEnter" />
+        <div class="form-ip">{{ target.clusterName || '未命名集群' }} · {{ isVipBrief(target) ? '集群 VIP' : '节点' }} {{ targetAddr(target) }}</div>
+        <div @keydown.enter.prevent="doEnter">
+          <t-input ref="pwdInput" v-model="password" type="password" placeholder="请输入集群密码后进入" class="form-field" @enter="doEnter" />
+        </div>
         <t-button theme="primary" block :loading="busy" @click="doEnter">进入集群管理</t-button>
       </div>
 
@@ -218,10 +248,11 @@ onMounted(() => { void scanVip(); });
               <ServerIcon class="ci-icon" />
               <div class="ci-main">
                 <div class="ci-name">{{ b.clusterName || '未命名集群' }}
+                  <t-tag size="small" :theme="isVipBrief(b) ? 'success' : 'default'" style="margin-left:6px">{{ isVipBrief(b) ? '集群 VIP' : '节点' }}</t-tag>
                   <t-tag v-if="b.isSelf" size="small" theme="primary" style="margin-left:6px">本机</t-tag>
                 </div>
                 <div class="ci-meta">
-                  <template v-if="b.vip">VIP {{ b.vip }} · </template>{{ b.nodeCount }} 节点 · {{ b.ip }}
+                  {{ b.nodeCount }} 节点 · {{ targetAddr(b) }}
                 </div>
               </div>
               <LockOnIcon v-if="b.hasPassword" class="ci-lock" />
@@ -244,7 +275,7 @@ onMounted(() => { void scanVip(); });
         <div class="add-row">
           <t-input-adornment style="flex:1">
             <template #append><t-button theme="primary" variant="outline" @click="connectManual">连接</t-button></template>
-            <t-input v-model="vipInput" placeholder="集群 VIP 或节点地址" @enter="connectManual" />
+            <t-input v-model="vipInput" placeholder="集群 VIP 或节点地址 host[:port]" @enter="connectManual" />
           </t-input-adornment>
         </div>
       </div>
@@ -260,8 +291,9 @@ onMounted(() => { void scanVip(); });
 .gate{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f4f6fb;padding:74px 24px 24px}
 /* 选择页独立控制条：置顶可拖动，含最小化/关闭（管理壳的标题栏复用） */
 .gate-bar{position:fixed;top:0;left:0;right:0;z-index:20}
-.gate-card{width:372px;max-width:100%;min-height:380px;background:#fff;border-radius:14px;padding:26px 30px;box-shadow:0 12px 40px rgba(47,84,235,.12);display:flex;flex-direction:column}
+.gate-card{width:372px;max-width:100%;min-height:310px;background:#fff;border-radius:14px;padding:26px 30px;box-shadow:0 12px 40px rgba(47,84,235,.12);display:flex;flex-direction:column}
 .gate-body{flex:1;display:flex;flex-direction:column;justify-content:center;min-height:0}
+.gate-body.form-mode{justify-content:flex-start;padding-top:14px}
 .gate-brand{display:flex;gap:14px;align-items:center;margin-bottom:20px}
 .gate-brand img{width:46px;height:46px;border-radius:10px}
 .gate-title{font-size:20px;font-weight:800;color:var(--brand)}
@@ -285,8 +317,8 @@ onMounted(() => { void scanVip(); });
 .cluster-item:hover{border-color:#2f54eb;background:#f8faff}
 .form-screen{padding:6px 0}
 /* 返回链接：与下方输入框左边缘对齐（整块上移一行，贴近品牌区） */
-.form-back{display:flex;align-self:flex-start;align-items:center;min-height:22px;position:relative;top:-22px}
-.form-title{font-size:17px;font-weight:700;margin:10px 0 5px}
+.form-back{display:flex;align-self:flex-start;align-items:center;min-height:22px;position:relative;top:-14px}
+.form-title{font-size:17px;font-weight:700;margin:2px 0 5px}
 .form-ip{font-size:12.5px;color:#888;margin-bottom:16px}
 .form-field{margin-bottom:12px}
 .ci-icon{font-size:22px;color:var(--brand)}

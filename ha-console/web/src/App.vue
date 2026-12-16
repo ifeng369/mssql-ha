@@ -5,6 +5,7 @@ import SideNav from '@/components/SideNav.vue';
 import ClusterSelectView from '@/views/ClusterSelectView.vue';
 import ClusterManageView from '@/views/ClusterManageView.vue';
 import BackupFilesView from '@/views/BackupFilesView.vue';
+import MaintenanceView from '@/views/MaintenanceView.vue';
 import LogsView from '@/views/LogsView.vue';
 import AboutView from '@/views/AboutView.vue';
 import LogDrawer from '@/components/LogDrawer.vue';
@@ -29,6 +30,7 @@ onMounted(() => { void initApp(); nextTick(() => hideBoot()); });
       <div class="page-area"><div class="view-wrap">
         <ClusterManageView v-if="state.page==='cluster'" />
         <BackupFilesView v-else-if="state.page==='files'" />
+        <MaintenanceView v-else-if="state.page==='maintenance'" />
         <LogsView v-else-if="state.page==='config'" />
         <AboutView v-else-if="state.page==='about'" />
         <!-- 未知 page 不再 fallback 到关于页，避免“地址与内容对不上”的误会 -->

@@ -2,23 +2,25 @@ use serde::{Deserialize, Serialize};
 
 pub type NodeId = String;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
     Unpaired,
+    #[default]
     Paired,
     Operational,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Primary,
     Secondary,
+    #[default]
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HaNode {
     pub id: NodeId,
@@ -46,6 +48,22 @@ pub struct HaNode {
     pub online: bool,
     #[serde(default)]
     pub is_leader: bool,
+    /// 本节点数据库同步（日志传送）状态，由控制台合并各 agent 的上报
+    #[serde(default)]
+    pub sync_db: String,
+    #[serde(default)]
+    pub sync_channel: String,
+    #[serde(default)]
+    pub sync_state: String,
+    #[serde(rename = "syncLagSec", default)]
+    pub sync_lag_sec: u64,
+    /// 所属设备 ID（同机单 agent）与实际 agent 端口
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub instance_key: String,
+    #[serde(default)]
+    pub agent_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +81,128 @@ pub struct ClusterStatus {
     pub leader_id: Option<NodeId>,
     pub vip_rw: String,
     pub vip_ro: String,
+    #[serde(default = "default_mask")]
+    pub vip_mask: String,
+    #[serde(default)]
+    pub vip_gateway: String,
     pub nodes: Vec<HaNode>,
+    /// 本机数据同步状态（日志传送）：从节点看 lag，主节点看最近日志备份
+    #[serde(default)]
+    pub sync: SyncState,
+}
+
+/// 数据同步状态：主节点按间隔做日志备份，从节点拉取并按顺序 RESTORE WITH STANDBY
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncState {
+    /// 被同步的用户库（兼容旧字段：取第一个库）
+    #[serde(default)]
+    pub db: String,
+    /// 全部同步库
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// 各库独立同步状态
+    #[serde(default)]
+    pub items: Vec<SyncItem>,
+    /// 通道：logship（日志传送）；保留 replication 供后续事务复制
+    #[serde(default)]
+    pub channel: String,
+    /// 本机是否在同步链路中
+    #[serde(default)]
+    pub running: bool,
+    /// 本机是否为主（日志源）
+    #[serde(default)]
+    pub is_primary: bool,
+    /// 主节点：最近一次日志备份完成时间（unix 秒）
+    #[serde(default)]
+    pub last_backup_at: i64,
+    /// 从节点：最近一次日志还原完成时间（unix 秒）
+    #[serde(default)]
+    pub last_restore_at: i64,
+    /// 从节点：最近还原的日志文件名
+    #[serde(default)]
+    pub last_file: String,
+    /// 主节点：已生成的日志序号；从节点：已还原的日志序号
+    #[serde(rename = "seq", default)]
+    pub seq: u64,
+    /// 还原时该日志在主节点上已存在多少秒（真正 RPO 口径）
+    #[serde(rename = "lagAtRestore", default)]
+    pub lag_at_restore: u64,
+    /// 当前延迟（秒）：lagAtRestore + 距今未再还原的时间
+    #[serde(rename = "lagSec", default)]
+    pub lag_sec: u64,
+    /// 初始化是否完成（从节点已恢复全量+至少一个日志）
+    #[serde(default)]
+    pub initialized: bool,
+    /// 从节点：已应用的全量备份文件名（主节点重新做全量时会变化，触发重灌）
+    #[serde(default)]
+    pub full_file: String,
+    /// 最近一次错误（空 = 正常）；控制台红色显示
+    #[serde(default)]
+    pub last_error: String,
+    /// 从节点 UNDO 文件（RESTORE ... WITH STANDBY 需要）
+    #[serde(default)]
+    pub undo_file: String,
+    /// 当前默认日志备份间隔（秒）
+    #[serde(default)]
+    pub log_sec: u64,
+    /// 按库单独配置的日志备份间隔（秒）
+    #[serde(default)]
+    pub log_sec_by_db: std::collections::HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncItem {
+    #[serde(default)]
+    pub db: String,
+    #[serde(rename = "seq", default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub last_backup_at: i64,
+    #[serde(default)]
+    pub last_restore_at: i64,
+    #[serde(default)]
+    pub last_file: String,
+    #[serde(rename = "lagAtRestore", default)]
+    pub lag_at_restore: u64,
+    #[serde(rename = "lagSec", default)]
+    pub lag_sec: u64,
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub full_file: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub undo_file: String,
+}
+
+/// 集群托管 SQL 账号
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterAccount {
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// ro = 只读(db_datareader)；rw = 读写(db_datareader+db_datawriter)
+    #[serde(default = "default_permission")]
+    pub permission: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub is_ha_admin: bool,
+    /// 内置账户标识：ha_sys（集群通信，密码不显示）/ ha_admin（管理账户，支持查看密码）
+    #[serde(default)]
+    pub built_in: String,
+    /// 账户启用/禁用（内置账户始终启用）
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub fn default_permission() -> String {
+    "ro".into()
 }
 
 /// 加入节点时逐个验证的 MSSQL 实例：agent 按端口在本地找到容器并验指定Ha用户
@@ -94,6 +233,11 @@ fn default_true() -> bool {
     true
 }
 
+fn default_mask() -> String {
+    "255.255.0.0".into()
+}
+
+
 /// 磁盘持久化的集群配置（data/cluster.json）：建集群保存，join 时被同步覆盖
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +252,44 @@ pub struct ClusterMeta {
     pub vip_rw: String,
     #[serde(default)]
     pub vip_ro: String,
+    #[serde(default = "default_mask")]
+    pub vip_mask: String,
+    #[serde(default)]
+    pub vip_gateway: String,
+    /// 集群运行态：重启后要恢复 phase/term/leader 与 VIP
+    #[serde(default = "default_phase")]
+    pub phase: Phase,
+    #[serde(default)]
+    pub term: u64,
+    #[serde(default)]
+    pub leader_id: Option<NodeId>,
+    /// 数据同步：目标库、日志间隔（秒）、本机 Ha 账号密码（自动重建链路用）
+    #[serde(default)]
+    pub sync_db: String,
+    /// 多库同步列表
+    #[serde(default)]
+    pub sync_dbs: Vec<String>,
+    #[serde(default = "default_log_sec")]
+    pub log_sec: u64,
+    /// 按数据库单独设置的日志备份间隔（秒）
+    #[serde(default)]
+    pub log_sec_by_db: std::collections::HashMap<String, u64>,
+    #[serde(default)]
+    pub sql_password: String,
+    /// 管理账户 ha_admin 密码密文（随机生成，支持在账号管理中查看/重置）
+    #[serde(default)]
+    pub ha_admin_enc: String,
+    /// 集群通信账号 ha_sys 密码密文（不对外显示）
+    #[serde(default)]
+    pub ha_sys_enc: String,
+}
+
+fn default_log_sec() -> u64 {
+    5
+}
+
+fn default_phase() -> Phase {
+    Phase::Paired
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,9 +300,6 @@ pub struct BackupPlan {
     pub full_cron: String,
     pub diff_hours: u64,
     pub log_sec: u64,
-    pub retain_full: u64,
-    pub retain_diff: u64,
-    pub retain_log: u64,
     pub bandwidth_mbps: u64,
 }
 
@@ -132,9 +311,6 @@ impl Default for BackupPlan {
             full_cron: "0 2 * * *".into(),
             diff_hours: 4,
             log_sec: 10,
-            retain_full: 7,
-            retain_diff: 12,
-            retain_log: 288,
             bandwidth_mbps: 200,
         }
     }
@@ -220,6 +396,11 @@ pub struct DbInstance {
     pub selectable: bool,
     #[serde(default)]
     pub note: String,
+    /// 实例归属集群（共享注册表）
+    #[serde(default)]
+    pub owner_cluster_id: String,
+    #[serde(default)]
+    pub owner_cluster_name: String,
 }
 
 fn default_container_port() -> u16 {

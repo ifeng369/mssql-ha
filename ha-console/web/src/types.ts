@@ -1,4 +1,4 @@
-export type PageKey = 'select' | 'cluster' | 'files' | 'config' | 'about';
+export type PageKey = 'select' | 'cluster' | 'files' | 'maintenance' | 'config' | 'about';
 export type Phase = 'unpaired' | 'paired' | 'operational';
 export type Role = 'primary' | 'secondary' | 'unknown';
 
@@ -24,6 +24,35 @@ export interface HaNode {
   lagMs: number;
   online: boolean;
   isLeader?: boolean;
+  /** 本节点数据同步（日志传送/复制）状态 */
+  syncDb?: string;
+  syncChannel?: string;
+  syncState?: string;
+  syncLagSec?: number;
+  deviceId?: string;
+  instanceKey?: string;
+  agentPort?: number;
+}
+
+export interface SyncState {
+  db: string;
+  databases: string[];
+  items: SyncItemState[];
+  channel: string;
+  running: boolean;
+  isPrimary: boolean;
+  lastBackupAt: number;
+  lastRestoreAt: number;
+  lastFile: string;
+  seq: number;
+  lagAtRestore: number;
+  lagSec: number;
+  initialized: boolean;
+  fullFile: string;
+  lastError: string;
+  undoFile: string;
+  logSec?: number;
+  logSecByDb?: Record<string, number>;
 }
 
 /** 加入节点时逐个 MSSQL 的验证结果 */
@@ -76,6 +105,29 @@ export interface DbInstance {
   version: string;
   selectable: boolean;
   note: string;
+  ownerClusterId?: string;
+  ownerClusterName?: string;
+}
+
+export interface SyncItemState {
+  db: string;
+  seq: number;
+  lagSec: number;
+  initialized: boolean;
+  lastFile: string;
+  lastError: string;
+}
+
+export interface ClusterAccount {
+  account: string;
+  databases: string[];
+  permission: string;
+  updatedAt?: string;
+  isHaAdmin?: boolean;
+  /** 内置账户：ha_sys / ha_admin */
+  builtIn?: string;
+  /** 启用状态 */
+  enabled?: boolean;
 }
 
 export interface ClusterStatus {
@@ -87,7 +139,10 @@ export interface ClusterStatus {
   leaderId: string | null;
   vipRw: string;
   vipRo: string;
+  vipMask?: string;
+  vipGateway?: string;
   nodes: HaNode[];
+  sync?: SyncState;
 }
 
 export interface BackupPlan {
@@ -96,9 +151,6 @@ export interface BackupPlan {
   fullCron: string;
   diffHours: number;
   logSec: number;
-  retainFull: number;
-  retainDiff: number;
-  retainLog: number;
   bandwidthMbps: number;
 }
 
@@ -110,6 +162,12 @@ export interface BackupFile {
   /** 备份时间，如 2026-12-12 02:00:00 */
   mtime: string;
   nodePresence: Record<string, boolean>;
+  db?: string;
+  port?: number;
+  source?: 'sync' | 'manual' | string;
+  chainId?: string;
+  protected?: boolean;
+  mtimeEpoch?: number;
 }
 
 export interface ClusterBrief {
@@ -127,6 +185,13 @@ export interface ClusterBrief {
   stale?: boolean;
   /** 集群 VIP（入口页按 VIP 找集群时展示） */
   vip?: string;
+  vipRo?: string;
+  /** 来源身份：cluster_vip（通过 VIP 代理访问）/ node（节点 agent 直连） */
+  identity?: string;
+  agentPort?: number;
+  deviceId?: string;
+  instances?: any[];
+  existing?: boolean;
   /** 集群 ID（同一集群经 VIP 与节点地址各探一次时用于去重） */
   clusterId?: string;
 }
@@ -134,6 +199,7 @@ export interface ClusterBrief {
 export interface LogLine {
   time: string;
   level: string;
+  category?: string;
   message: string;
 }
 

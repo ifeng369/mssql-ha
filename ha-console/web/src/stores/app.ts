@@ -67,7 +67,7 @@ function applyHashGate() {
   const h = window.location.hash.replace(/^#\/?/, '');
   const authedHere = !!state.draft
     || (state.selectedIp && sessionStorage.getItem(`mssqlha-authed-${state.selectedIp}`) === '1');
-  if (['cluster', 'files', 'config', 'about'].includes(h) && authedHere) {
+  if (['cluster', 'files', 'maintenance', 'config', 'about'].includes(h) && authedHere) {
     state.page = h as PageKey;
   } else {
     state.page = 'select';
@@ -154,7 +154,7 @@ export function navigate(page: PageKey) {
 /** 旧版本 hash 兼容：pair/overview→cluster，backup/settings→config；空/未知→select 入口 */
 const LEGACY_PAGE: Record<string, PageKey> = {
   pair: 'cluster', overview: 'cluster', backup: 'config', settings: 'config',
-  cluster: 'cluster', files: 'files', config: 'config', about: 'about', select: 'select', '': 'select',
+  cluster: 'cluster', files: 'files', maintenance: 'maintenance', config: 'config', about: 'about', select: 'select', '': 'select',
   selec: 'select', // 容错：地址栏缺字母的拼写也回到入口
 };
 export function pageFromHash(): PageKey {

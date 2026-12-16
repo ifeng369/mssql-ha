@@ -1,7 +1,7 @@
 //! 手动安装的 MSSQL 自动配置：混合验证+TCP+重启+防火墙，最后按Ha用户设密码/建账户并验登录。
 //!
 //! - 容器模式：账户/TCP 出厂即开，跳过系统配置，直接验登录。
-//! - Windows 原生：注册表开混合验证 + TCP，重启服务，sqlcmd（Windows 身份）设 SA 或新建登录，netsh 放行。
+//! - Windows 原生：注册表开混合验证 + TCP，重启服务，内置 TDS 访问（Windows 本机身份）设 SA 或新建登录，netsh 放行。
 //! - Linux 原生：sa 用 mssql-conf 设密码 + 重启服务（尽力而为，逐项上报）；非 sa 只验现成账户。
 //! - 密码只进内存，不记日志不回传；复杂度由 SQL Server 自己校验，失败原样上报。
 
@@ -89,13 +89,7 @@ async fn windows_setup(login: &str, pw: &str, requested_port: u16, steps: &mut V
         steps.push(step("port", true, format!("端口 {} 被占用，改用 {}", port, new)));
         port = new;
     }
-    // 0. sqlcmd 必须有（设 SA 全靠它；没有就中止，提示装 mssql-tools）
-    let sqlcmd = crate::mssql::sqlcmd_path();
-    if let Err(e) = run(&sqlcmd, &["-?"], 15).await {
-        steps.push(step("sqlcmd", false, format!("本机无 sqlcmd（{}），无法设置 SA，请先装 mssql-tools", e)));
-        return port;
-    }
-    steps.push(step("sqlcmd", true, format!("sqlcmd 可用（{}）", sqlcmd)));
+    steps.push(step("dbaccess", true, "内置数据库访问可用（TDS，Windows 本机身份）".into()));
     // 1. 找 SQL Server 服务名（MSSQL$SQLEXPRESS / MSSQLSERVER）
     let svc = match run(
         "powershell",
@@ -173,10 +167,16 @@ async fn windows_setup(login: &str, pw: &str, requested_port: u16, steps: &mut V
     }
     steps.push(step("restart", true, format!("服务 {} 已重启", svc)));
     // 6. 账户：sa 则开 SA + 改密码；其它名则新建 SQL 登录并授予 sysadmin（SA 原样不动）
-    let server = if inst == "MSSQLSERVER" { "localhost".to_string() } else { format!("localhost\\{}", inst) };
+    // 服务重启后 TCP 监听可能还需几秒，先等端口就绪再执行
+    for _ in 0..30 {
+        if tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port)))
+            .await.map(|r| r.is_ok()).unwrap_or(false)
+        { break; }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
     if login.eq_ignore_ascii_case("sa") {
         let q = format!("ALTER LOGIN sa WITH PASSWORD='{}'; ALTER LOGIN sa ENABLE;", tsql_quote(pw));
-        if let Err(e) = run(&sqlcmd, &["-S", &server, "-E", "-Q", &q], 60).await {
+        if let Err(e) = crate::mssql::sql_exec_windows_auth(port, &q).await {
             steps.push(step("sa", false, format!("SA 设置失败（{}，多为密码复杂度不够）", e)));
             return port;
         }
@@ -187,7 +187,7 @@ async fn windows_setup(login: &str, pw: &str, requested_port: u16, steps: &mut V
             tsql_ident(login),
             tsql_quote(pw),
         );
-        if let Err(e) = run(&sqlcmd, &["-S", &server, "-E", "-Q", &q], 60).await {
+        if let Err(e) = crate::mssql::sql_exec_windows_auth(port, &q).await {
             steps.push(step("account", false, format!("Ha用户 {} 创建失败（{}，多为密码复杂度不够）", login, e)));
             return port;
         }

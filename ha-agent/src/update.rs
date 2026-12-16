@@ -105,7 +105,7 @@ fn update_dir(st: &Arc<AppState>) -> std::path::PathBuf {
 }
 
 /// app.update.download：按清单 agent 节下载单个文件，验 SHA，进度进 update_prog + 运行日志
-pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, size: u64) -> Result<Value, String> {
+pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, size: u64, sig: &str) -> Result<Value, String> {
     {
         let mut p = st.update_prog.lock().await;
         *p = UpdateProgress { phase: "downloading".into(), total: size, ..Default::default() };
@@ -116,7 +116,7 @@ pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, 
         if sha256_file(&target).map(|d| d.eq_ignore_ascii_case(sha.trim())).unwrap_or(false) {
             let mut p = st.update_prog.lock().await;
             *p = UpdateProgress { phase: "done".into(), received: size, total: size, file: target.to_string_lossy().to_string(), ..Default::default() };
-            st.push_log(format!("更新包已存在且校验通过，直接复用 {}", name)).await;
+            st.push_log("info", "update", format!("更新包已存在且校验通过，直接复用 {}", name)).await;
             return Ok(json!({ "file": target.to_string_lossy(), "reused": true }));
         }
         let _ = std::fs::remove_file(&target);
@@ -164,11 +164,20 @@ pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, 
         *p = UpdateProgress { phase: "error".into(), error: "更新包校验失败".into(), ..Default::default() };
         return Err("更新包 SHA256 校验失败，已删除".into());
     }
+    // Ed25519 签名校验（框架）：有签名则验签，无签名兼容模式放行并告警
+    match crate::security::verify_signature(&target, sig) {
+        Ok(true) => st.push_log("info", "update", format!("更新包 {} Ed25519 签名校验通过", name)).await,
+        Ok(false) => st.push_log("warn", "update", format!("更新包 {} 未携带 Ed25519 签名（兼容模式放行）", name)).await,
+        Err(e) => {
+            let _ = std::fs::remove_file(&target);
+            return Err(format!("更新包签名校验失败：{}", e));
+        }
+    }
     {
         let mut p = st.update_prog.lock().await;
         *p = UpdateProgress { phase: "done".into(), received, total, file: target.to_string_lossy().to_string(), ..Default::default() };
     }
-    st.push_log(format!("更新包就绪 {}（{} 字节，SHA 对上）", name, received)).await;
+    st.push_log("info", "update", format!("更新包就绪 {}（{} 字节，SHA 对上）", name, received)).await;
     Ok(json!({ "file": target.to_string_lossy(), "received": received }))
 }
 
@@ -227,7 +236,7 @@ pub async fn apply_pkg(
         let mut p = st.update_prog.lock().await;
         *p = UpdateProgress { phase: "applying".into(), file: path.to_string_lossy().to_string(), ..Default::default() };
     }
-    st.push_log(format!("更新已移交 ha-updater（目标版本 {}）：本进程即将退出，稍后以新版本归来", version)).await;
+    st.push_log("info", "update", format!("更新已移交 ha-updater（目标版本 {}）：本进程即将退出，稍后以新版本归来", version)).await;
     // detached 拉起 updater，把接力棒交出去；本进程退出后 updater 才动手
     let mut cmd = std::process::Command::new("cmd.exe");
     cmd.args(["/c", "start", "", &updater.to_string_lossy()]);

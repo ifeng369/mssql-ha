@@ -1,50 +1,178 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api } from '@/api/bridge';
 import { state } from '@/stores/app';
+import TablePager from '@/components/TablePager.vue';
+import type { BackupFile } from '@/types';
 
+const tab = ref('files');
 const busy = ref('');
-const showPlan = ref(false);
+const loading = ref(false);
+const files = ref<BackupFile[]>([]);
+const sources = ref<any[]>([]);
+const history = ref<any[]>([]);
+const rows = computed(() => {
+  const seen = new Set<string>();
+  const out: Array<BackupFile & { _key: string }> = [];
+  for (const f of files.value) {
+    if (seen.has(f.name)) continue;
+    seen.add(f.name);
+    out.push({ ...f, _key: f.name });
+  }
+  return out;
+});
+
+// 客户端分页：两个 tab 各自独立
+const filePage = ref(1);
+const filePageSize = ref(50);
+const pagedRows = computed(() => rows.value.slice((filePage.value - 1) * filePageSize.value, filePage.value * filePageSize.value));
+const histPage = ref(1);
+const histPageSize = ref(50);
+const pagedHistory = computed(() => history.value.slice((histPage.value - 1) * histPageSize.value, histPage.value * histPageSize.value));
+
 const cols = [
-  { colKey: 'name', title: '文件名' },
-  { colKey: 'mtime', title: '备份时间' },
-  { colKey: 'kind', title: '类型' },
-  { colKey: 'size', title: '大小' },
-  { colKey: 'sha256', title: 'SHA256' },
-  { colKey: 'presence', title: '节点对账' },
-  { colKey: 'op', title: '操作' },
+  { colKey: 'name', title: '文件名', ellipsis: true },
+  { colKey: 'db', title: '数据库', ellipsis: true, width: 100 },
+  { colKey: 'mtime', title: '备份时间', ellipsis: true },
+  { colKey: 'kind', title: '类型', ellipsis: true },
+  { colKey: 'size', title: '大小', ellipsis: true, width: 90 },
+  { colKey: 'sha256', title: 'SHA256', ellipsis: true },
+  { colKey: 'op', title: '操作', width: 80 },
 ];
 
 function fmtSize(n: number) {
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)}GB`;
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)}MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(1)}KB`;
-  return `${n}B`;
+  return `${n || 0}B`;
+}
+function nowStamp(): string {
+  const d = new Date();
+  const p = (x: number) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
 }
 
-async function openPlan() {
-  showPlan.value = true;
+
+async function refresh(silent = false) {
+  if (!silent) loading.value = true;
   try {
-    state.plan = await api.plan();
+    const r = await api.backupCatalog();
+    files.value = r.files ?? [];
+    sources.value = r.sources ?? [];
+    state.files = files.value;
+    filePage.value = 1;
   } catch (e) {
-    MessagePlugin.error(e instanceof Error ? e.message : String(e));
-  }
+    if (!silent) MessagePlugin.error(e instanceof Error ? e.message : String(e));
+  } finally { if (!silent) loading.value = false; }
 }
-async function savePlan() {
-  if (!state.plan) return;
+async function loadHistory() {
   try {
-    state.plan = await api.savePlan(state.plan);
-    showPlan.value = false;
-    MessagePlugin.success(`计划已同步全网 v${state.plan.version}`);
-  } catch (e) {
-    MessagePlugin.error(e instanceof Error ? e.message : String(e));
-  }
+    history.value = (await api.restoreHistory()).items ?? [];
+    histPage.value = 1;
+  } catch { history.value = []; }
 }
 
-async function download(name: string) {
-  busy.value = name;
+// 立即备份
+const showBackup = ref(false);
+const backupForm = reactive({ port: 1433, db: 'test' });
+const backupDbOptions = computed(() => {
+  const seen = new Set<string>();
+  for (const s of sources.value) if (s?.db) seen.add(String(s.db));
+  return [...seen].sort().map((db) => ({ label: db, value: db }));
+});
+function backupPortFor(db: string) {
+  const s = sources.value.find((x) => x.db === db && x.ready) || sources.value.find((x) => x.db === db);
+  return s?.port || backupForm.port || 1433;
+}
+function openBackup(port?: number, db?: string) {
+  const pick = sources.value.find((s) => s.ready) || sources.value[0];
+  backupForm.db = db || pick?.db || '';
+  backupForm.port = port || pick?.port || 1433;
+  showBackup.value = true;
+}
+async function doBackup() {
+  if (!backupForm.db.trim()) { MessagePlugin.warning('请选择数据库'); return; }
+  busy.value = 'backup';
   try {
-    const r = await api.download(name);
+    const r = await api.backupRun(backupPortFor(backupForm.db.trim()), backupForm.db.trim(), 'FULL');
+    MessagePlugin.success(`完整备份完成：${r.file?.name || ''}`);
+    showBackup.value = false;
+    await refresh(true);
+  } catch (e) { MessagePlugin.error(e instanceof Error ? e.message : String(e)); }
+  finally { busy.value = ''; }
+}
+async function cleanup() {
+  busy.value = 'cleanup';
+  try {
+    const r = await api.backupCleanup(14);
+    MessagePlugin.success(r.removed?.length ? `已清理 ${r.removed.length} 个过期手工备份` : '没有需要清理的过期手工备份');
+    await refresh(true);
+  } catch (e) { MessagePlugin.error(e instanceof Error ? e.message : String(e)); }
+  finally { busy.value = ''; }
+}
+
+// 恢复向导
+const showRestore = ref(false);
+const plan = ref<any>(null);
+const planning = ref(false);
+const restoring = ref(false);
+const result = ref<any>(null);
+const form = reactive({ db: '', port: 0 as number, targetTime: '', newName: '' });
+function restoreTimeMs(s: string) {
+  const t = new Date((s || '').replace(' ', 'T')).getTime();
+  return Number.isNaN(t) ? null : t;
+}
+function disableRestoreDate(d: Date) {
+  const t = d.getTime();
+  const lo = restoreTimeMs(plan.value?.earliest || '');
+  const hi = restoreTimeMs(plan.value?.latest || '');
+  return (lo != null && t < lo) || (hi != null && t > hi);
+}
+const restoreConfirmText = computed(() =>
+  `将把数据库 ${form.db} 恢复到新数据库 ${form.newName.trim()}（目标时间 ${plan.value?.targetTime || ''}）。不会覆盖或修改原数据库，是否继续？`);
+
+function openRestore(src?: any) {
+  const pick = src || sources.value.find((s) => s.ready) || sources.value[0];
+  if (!pick) { MessagePlugin.warning('当前节点没有可用的同步备份源'); return; }
+  result.value = null;
+  plan.value = null;
+  form.db = pick.db;
+  form.port = pick.port;
+  form.targetTime = pick.latest || '';
+  form.newName = `${pick.db}_pitr_${nowStamp()}`;
+  showRestore.value = true;
+  void loadPlan();
+}
+async function loadPlan() {
+  if (!form.db) return;
+  planning.value = true;
+  try {
+    const t = form.targetTime.replace('T', ' ');
+    plan.value = await api.restoreChainPlan(form.db, form.port || undefined, t || undefined);
+  } catch (e) {
+    plan.value = null;
+    MessagePlugin.error(e instanceof Error ? e.message : String(e));
+  } finally { planning.value = false; }
+}
+async function doRestore() {
+  if (!form.newName.trim()) { MessagePlugin.warning('请输入新数据库名'); return; }
+  if (!plan.value?.ready) { MessagePlugin.warning('当前没有可用的恢复链'); return; }
+  restoring.value = true;
+  result.value = null;
+  try {
+    const r = await api.restoreNewDatabase(form.db, form.newName.trim(), form.port, form.targetTime.replace('T', ' '));
+    result.value = r;
+    MessagePlugin.success(`已恢复到新库 ${r.newDb}，耗时 ${r.durationMs} ms`);
+    await loadHistory();
+  } catch (e) { MessagePlugin.error(e instanceof Error ? e.message : String(e)); }
+  finally { restoring.value = false; }
+}
+
+async function download(row: BackupFile) {
+  busy.value = `dl:${row.name}`;
+  try {
+    const r = await api.download(row.name, row.db, row.port);
     const bin = atob(r.base64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -57,43 +185,146 @@ async function download(name: string) {
     a.remove();
     URL.revokeObjectURL(url);
     MessagePlugin.success(`已下载 ${r.name}`);
-  } catch (e) {
-    MessagePlugin.error(e instanceof Error ? e.message : String(e));
-  } finally { busy.value = ''; }
+  } catch (e) { MessagePlugin.error(e instanceof Error ? e.message : String(e)); }
+  finally { busy.value = ''; }
 }
-onMounted(() => { if (!state.plan) api.plan().then((p) => { state.plan = p; }).catch(() => {}); });
-</script>
-<template>
-  <div class="card">
-    <div style="display:flex;align-items:center;justify-content:space-between">
-      <span class="card-title">备份文件（多节点对账 manifest，支持下载）</span>
-      <t-button theme="primary" variant="outline" @click="openPlan">备份计划</t-button>
-    </div>
-    <t-table :data="state.files" :columns="cols" row-key="name" size="small" style="margin-top:10px">
-      <template #mtime="{ row }">{{ row.mtime || '—' }}</template>
-      <template #kind="{ row }"><t-tag size="small">{{ row.kind }}</t-tag></template>
-      <template #size="{ row }">{{ fmtSize(row.size) }}</template>
-      <template #sha256="{ row }"><span style="font-size:12px;color:#888">{{ String(row.sha256).slice(0, 12) }}…</span></template>
-      <template #presence="{ row }">
-        <span v-for="(v,k) in row.nodePresence" :key="k" :style="{color: v?'#00a870':'#e34d59', marginRight:'8px', fontSize:'12.5px'}">{{ k }}{{ v?'✓':'✗' }}</span>
-      </template>
-      <template #op="{ row }">
-        <t-button size="small" variant="outline" :loading="busy===row.name" @click="download(row.name)">下载</t-button>
-      </template>
-    </t-table>
 
-    <t-dialog v-model:visible="showPlan" header="备份计划设置" :on-confirm="savePlan" confirm-btn="保存并同步全网">
-      <div v-if="state.plan" style="padding:6px 0">
-        <div style="font-size:12.5px;color:#888">改一台 = 同步全网 v{{ state.plan.version }}</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px;align-items:center">
-          <span>每天FULL</span><t-input v-model="state.plan.fullCron" />
-          <span>DIFF间隔(小时)</span><t-input v-model="state.plan.diffHours" type="number" />
-          <span>LOG间隔(秒)</span><t-input v-model="state.plan.logSec" type="number" />
-          <span>保留FULL(天)</span><t-input v-model="state.plan.retainFull" type="number" />
-          <span>同步限速(Mbps)</span><t-input v-model="state.plan.bandwidthMbps" type="number" />
+onMounted(() => { void refresh(); void loadHistory(); });
+</script>
+
+<template>
+  <div class="backup-page">
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">备份文件</span>
+        <span class="muted">当前节点可恢复源 {{ sources.filter((s) => s.ready).length }} 个 / 共 {{ sources.length }} 个</span>
+        <div class="head-actions">
+          <t-button size="small" variant="outline" :loading="loading" @click="refresh()">刷新</t-button>
+          <t-button size="small" variant="outline" :loading="busy==='cleanup'" @click="cleanup">清理过期手工备份</t-button>
+          <t-button size="small" variant="outline" @click="openBackup()">立即完整备份</t-button>
+          <t-button size="small" theme="primary" :disabled="!sources.some((s) => s.ready)" @click="openRestore()">恢复到新库</t-button>
+        </div>
+      </div>
+      <t-tabs v-model="tab" class="fill-tabs">
+        <t-tab-panel value="files" label="备份文件">
+          <div class="tab-pane-body">
+            <div class="pane-scroll">
+              <t-table :data="pagedRows" :columns="cols" row-key="_key" size="small" :loading="loading">
+                <template #db="{ row }">{{ row.db || '—' }}</template>
+                <template #mtime="{ row }">{{ row.mtime || '—' }}</template>
+                <template #kind="{ row }">
+                  <t-tag size="small" variant="outline" :theme="row.kind==='FULL' ? 'primary' : 'default'">{{ row.kind }}</t-tag>
+                  <t-tag v-if="row.protected" size="small" variant="outline" theme="success" style="margin-left:4px">受保护</t-tag>
+                  <t-tag v-if="row.source==='manual'" size="small" variant="outline" theme="warning" style="margin-left:4px">手工</t-tag>
+                </template>
+                <template #size="{ row }">{{ fmtSize(row.size) }}</template>
+                <template #sha256="{ row }">{{ String(row.sha256 || '').slice(0, 12) }}…</template>
+                <template #op="{ row }">
+                  <t-button size="small" variant="outline" :loading="busy===`dl:${row.name}`" @click="download(row)">下载</t-button>
+                </template>
+              </t-table>
+              <div v-if="!files.length" class="empty">暂无备份文件</div>
+            </div>
+            <TablePager v-model:page="filePage" v-model:page-size="filePageSize" :total="rows.length" />
+          </div>
+        </t-tab-panel>
+        <t-tab-panel value="history" label="恢复记录">
+          <div class="tab-pane-body">
+            <div class="pane-scroll">
+              <table class="hist-table">
+                <thead>
+                  <tr><th>完成时间</th><th>源库</th><th>新库</th><th>端口</th><th>目标时间</th><th>日志数</th><th>耗时(ms)</th><th>结果</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="h in pagedHistory" :key="h.id">
+                    <td>{{ h.finishedAt }}</td>
+                    <td>{{ h.db }}</td>
+                    <td>{{ h.newName }}</td>
+                    <td>{{ h.port }}</td>
+                    <td>{{ h.targetTime }}</td>
+                    <td>{{ h.logCount }}</td>
+                    <td>{{ h.durationMs }}</td>
+                    <td :style="{ color: h.ok ? '#00875a' : '#d54941' }">{{ h.ok ? '成功' : ('失败：' + (h.error || '')) }}</td>
+                  </tr>
+                  <tr v-if="!history.length"><td colspan="8" class="empty">暂无恢复记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <TablePager v-model:page="histPage" v-model:page-size="histPageSize" :total="history.length" />
+          </div>
+        </t-tab-panel>
+      </t-tabs>
+    </div>
+
+    <t-dialog v-model:visible="showBackup" header="立即完整备份" width="420px" :footer="false">
+      <div style="display:flex;flex-direction:column;gap:12px;padding:6px 0">
+        <div>数据库<t-select v-model="backupForm.db" :options="backupDbOptions" filterable placeholder="选择数据库" style="margin-top:4px" /></div>
+        <div class="muted">使用 COPY_ONLY、CHECKSUM 写入独立备份目录，不影响日志传送链。</div>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <t-button variant="outline" :disabled="busy==='backup'" @click="showBackup = false">取消</t-button>
+          <t-button theme="primary" :loading="busy==='backup'" @click="doBackup">开始备份</t-button>
+        </div>
+      </div>
+    </t-dialog>
+
+    <t-dialog v-model:visible="showRestore" header="恢复到新数据库（时间点恢复）" width="620px" :footer="false">
+      <div style="display:flex;flex-direction:column;gap:10px;padding:6px 0">
+        <div class="hint">只恢复到新库，不会覆盖或修改原数据库，也不会停止日志同步。仅拉取选中完整备份及其后的日志链。</div>
+        <div class="grid2">
+          <div>源数据库<t-input v-model="form.db" disabled style="margin-top:4px" /></div>
+          <div>目标实例端口<t-input v-model.number="form.port" disabled style="margin-top:4px" /></div>
+          <div>目标时间
+            <t-date-picker v-model="form.targetTime" enable-time-picker value-type="YYYY-MM-DD HH:mm:ss" format="YYYY-MM-DD HH:mm:ss" placeholder="选择目标时间" style="width:100%;margin-top:4px" :disable-date="disableRestoreDate" @change="loadPlan" />
+          </div>
+          <div>新数据库名<t-input v-model="form.newName" placeholder="例如 test_pitr_20261216_1030" style="margin-top:4px" /></div>
+        </div>
+        <div v-if="planning" class="muted">正在计算可用恢复链…</div>
+        <div v-if="plan" class="plan-box">
+          <div v-if="!plan.ready" style="color:#d54941">{{ plan.reason || '当前没有可用恢复链' }}</div>
+          <template v-else>
+            <div class="plan-line"><b>可用时间窗：</b>{{ plan.earliest }} ~ {{ plan.latest }}</div>
+            <div class="plan-line"><b>选中完整备份：</b>{{ plan.fullFile }}（{{ plan.earliest }}）</div>
+            <div class="plan-line"><b>将应用日志：</b>{{ plan.logCount }} / {{ plan.totalLogs }} 条；最后恢复到 {{ plan.actualTime }}</div>
+            <div class="plan-line"><b>精确时间边界：</b>{{ plan.useStopAt ? '使用 STOPAT 截断到最后一条日志内目标时间' : '恢复到最新日志备份结束点' }}</div>
+            <div class="plan-line"><b>操作方式：</b>仅创建新库 {{ form.newName || '（请填写）' }}，原库保持在线；失败只清理本次新库。</div>
+          </template>
+        </div>
+        <div v-if="result" class="result-box">
+          <div><b>恢复成功：</b>{{ result.newDb }}（实例端口 {{ result.port }}）</div>
+          <div>目标时间：{{ result.targetTime }}；实际恢复到：{{ result.actualTime }}；日志 {{ result.logCount }} 条；耗时 {{ result.durationMs }} ms</div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <t-button variant="outline" :disabled="restoring" @click="showRestore = false">关闭</t-button>
+          <t-button variant="outline" :disabled="planning || restoring" @click="loadPlan">重新计算链</t-button>
+          <t-popconfirm :content="restoreConfirmText" theme="warning" confirm-btn="继续恢复" cancel-btn="取消" @confirm="doRestore">
+            <t-button theme="primary" :loading="restoring" :disabled="!plan?.ready || planning">恢复到新库</t-button>
+          </t-popconfirm>
         </div>
       </div>
     </t-dialog>
   </div>
 </template>
-<style scoped>.card-title{font-size:15px;font-weight:600}</style>
+<style scoped>
+.backup-page{height:100%;display:flex;flex-direction:column}
+.backup-page>.card{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.card-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.head-actions{margin-left:auto;display:flex;gap:8px}
+.card-title{font-size:15px;font-weight:600}
+.muted{font-size:12.5px;color:#8a94a6}
+.empty{color:#9aa3b2;font-size:12px;text-align:center;padding:20px}
+.hint{font-size:12.5px;color:#5c6675;background:#f4f7ff;border:1px solid #e2e9ff;border-radius:6px;padding:8px 10px;line-height:1.6}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+.time-input{width:100%;height:32px;border:1px solid #d5d9e2;border-radius:5px;padding:0 8px;font-size:12.5px;margin-top:4px;box-sizing:border-box}
+.plan-box{font-size:12.5px;line-height:1.75;background:#fbfcfe;border:1px solid #e8ecf3;border-radius:6px;padding:8px 10px}
+.plan-line{word-break:break-all}
+.result-box{font-size:12.5px;line-height:1.7;color:#00875a;background:#eefaf4;border:1px solid #cdeedd;border-radius:6px;padding:8px 10px}
+.fill-tabs{display:flex;flex-direction:column;flex:1;min-height:0}
+:deep(.t-tabs__content){flex:1;min-height:0}
+:deep(.t-tab-panel){height:100%}
+.tab-pane-body{height:100%;display:flex;flex-direction:column;min-height:0}
+.pane-scroll{flex:1;min-height:0;overflow:auto;margin-top:8px}
+:deep(.t-table){font-size:12px}
+.hist-table{border-collapse:collapse;width:100%;font-size:12px}
+.hist-table th,.hist-table td{border-bottom:1px solid #eef0f4;padding:6px 8px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.hist-table th{color:#7a8190;font-weight:500}
+</style>

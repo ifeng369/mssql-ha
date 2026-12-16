@@ -5,7 +5,7 @@ const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let plan: BackupPlan = {
   planId: 'bizdb-01', version: 18, fullCron: '0 2 * * *',
-  diffHours: 4, logSec: 10, retainFull: 7, retainDiff: 12, retainLog: 288, bandwidthMbps: 200,
+  diffHours: 4, logSec: 10, bandwidthMbps: 200,
 };
 
 let cluster: ClusterStatus = {

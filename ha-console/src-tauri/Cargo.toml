@@ -18,3 +18,6 @@ sha2 = "0.10"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 mdns-sd = "0.22"
 tokio = { version = "1", features = ["full"] }
+aes-gcm = "0.10"
+base64 = "0.22"
+rustls = "0.23"

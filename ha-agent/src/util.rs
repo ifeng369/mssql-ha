@@ -13,6 +13,59 @@ pub(crate) fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// 生成强随机密码（字母数字混合，长度 len）
+pub(crate) fn random_password(len: usize) -> String {
+    use rand::Rng;
+    const CH: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";
+    let mut rng = rand::thread_rng();
+    (0..len).map(|_| CH[rng.gen_range(0..CH.len())] as char).collect()
+}
+
+/// 对称加密（SHA256 密钥流异或 + base64），仅用于配置落盘脱敏，明文不落盘
+pub(crate) fn encrypt_secret(plain: &str, key_material: &str) -> String {
+    if plain.is_empty() { return String::new(); }
+    let key = sha256_hex(&format!("mssql-ha-secret-v1|{}", key_material));
+    let mut out = Vec::with_capacity(plain.len());
+    let mut counter: u32 = 0;
+    let mut pos = 0usize;
+    let data = plain.as_bytes();
+    while pos < data.len() {
+        let mut h = Sha256::new();
+        h.update(key.as_bytes());
+        h.update(counter.to_be_bytes());
+        let block = h.finalize();
+        for b in block.iter() {
+            if pos >= data.len() { break; }
+            out.push(data[pos] ^ b);
+            pos += 1;
+        }
+        counter += 1;
+    }
+    b64_encode(&out)
+}
+
+pub(crate) fn decrypt_secret(enc: &str, key_material: &str) -> String {
+    if enc.trim().is_empty() { return String::new(); }
+    let Ok(data) = decode_b64(enc.trim()) else { return String::new(); };
+    let key = sha256_hex(&format!("mssql-ha-secret-v1|{}", key_material));
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter: u32 = 0;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let mut h = Sha256::new();
+        h.update(key.as_bytes());
+        h.update(counter.to_be_bytes());
+        let block = h.finalize();
+        for b in block.iter() {
+            if pos >= data.len() { break; }
+            out.push(data[pos] ^ b);
+            pos += 1;
+        }
+        counter += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 pub(crate) fn sha256_file(p: &std::path::Path) -> Result<String, String> {
     let bytes = std::fs::read(p).map_err(|e| format!("读取文件失败：{}", e))?;
     let mut h = Sha256::new();

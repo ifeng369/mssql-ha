@@ -72,16 +72,16 @@ pub async fn spawn_mdns(st: Arc<AppState>) {
                 let _ = daemon.unregister(&full);
             }
             let name = mdns_instance(&ip, st.port);
-            let props = vec![
-                ("cn".to_string(), c.cluster_name.clone()),
-                ("cid".to_string(), c.cluster_id.clone()),
-                ("pw".to_string(), if meta.password_hash.is_empty() { "0".into() } else { "1".into() }),
-                ("ph".to_string(), phase.clone()),
-                ("nn".to_string(), c.nodes.len().to_string()),
-                ("fac".to_string(), if is_factory(&meta) { "1".into() } else { "0".into() }),
-                ("ver".to_string(), env!("CARGO_PKG_VERSION").to_string()),
-                ("fp".to_string(), st.pairing.lock().await.node_fp().to_string()),
-            ];
+            // mDNS TXT 摘要同样加密，避免集群名/指纹/节点数明文泄露（见 security.rs shortcut）
+            let summary = json!({
+                "cn": c.cluster_name, "cid": c.cluster_id,
+                "pw": if meta.password_hash.is_empty() { 0 } else { 1 },
+                "ph": phase, "nn": c.nodes.len(),
+                "fac": if is_factory(&meta) { 1 } else { 0 },
+                "ver": env!("CARGO_PKG_VERSION"),
+                "fp": st.pairing.lock().await.node_fp().to_string(),
+            });
+            let props = vec![("e".to_string(), crate::security::discover_encrypt(&summary.to_string()).unwrap_or_default())];
             match ServiceInfo::new(MDNS_TYPE, &name, &host, &ip[..], st.port, &props[..]) {
                 Ok(info) => {
                     let full = info.get_fullname().to_string();
@@ -115,30 +115,105 @@ pub async fn spawn_responder(st: Arc<AppState>) {
             Ok(x) => x,
             Err(_) => continue,
         };
-        if !buf[..n].starts_with(MAGIC.as_bytes()) {
+        let req_str = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        let is_join_scan = req_str.starts_with(MAGIC);
+        let is_cluster_scan = req_str.starts_with("MSSQLHA_CLUSTER/1");
+        let is_joinable = req_str.starts_with("MSSQLHA_JOINABLE/1");
+        if !is_join_scan && !is_cluster_scan && !is_joinable {
             continue;
         }
-        // 已入集群的节点不应答发现（“加入集群的节点不能被发现有”）
         let meta = load_meta(&st);
-        if !is_factory(&meta) {
+        if is_joinable {
+            // 仅当前集群成员设备应答（携带 requesterClusterId），其他集群无法发现
+            let requester = req_str.trim_start_matches("MSSQLHA_JOINABLE/1").trim();
+            if requester.is_empty() || meta.cluster_id.is_empty() || meta.cluster_id != requester || is_factory(&meta) {
+                continue;
+            }
+        } else if is_join_scan && !is_factory(&meta) {
+            continue;
+        } else if is_cluster_scan && is_factory(&meta) {
             continue;
         }
         let c = st.cluster.read().await.clone();
+        let cid_now = load_meta(&st).cluster_id;
         let fp = st.pairing.lock().await.node_fp().to_string();
-        let reply = json!({
-            "proto": "mssqlha-discover/1",
+        let mut local_instances: Vec<serde_json::Value> = c.nodes.iter()
+            .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
+            .map(|n| {
+                let port = n.mssql.iter().find(|m| m.ok).or_else(|| n.mssql.first()).map(|m| m.port).unwrap_or(0);
+                json!({
+                    "id": n.id,
+                    "instanceKey": n.instance_key,
+                    "dbPort": port,
+                    "role": n.role,
+                    "isLeader": n.is_leader,
+                    "joined": true,
+                    "kind": "",
+                    "name": n.hostname,
+                })
+            }).collect();
+        if is_joinable {
+            // 当前集群设备上尚未加入的实例：其他集群占用的实例不暴露；factory 设备未入集群不上报
+            let joined_ports: std::collections::HashSet<u16> = c.nodes.iter()
+                .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
+                .flat_map(|n| n.mssql.iter().map(|m| m.port))
+                .collect();
+            let joined_keys: std::collections::HashSet<String> = c.nodes.iter()
+                .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
+                .map(|n| n.instance_key.clone()).filter(|k| !k.is_empty()).collect();
+            for inst in crate::mssql::list_db_instances().await {
+                if !inst.running || inst.host_port == 0 || joined_ports.contains(&inst.host_port) { continue; }
+                let ikey = crate::registry::instance_key(&inst.kind, &inst.name, inst.host_port);
+                if joined_keys.contains(&ikey) { continue; }
+                let mut owner_cid = String::new();
+                let mut owner_name = String::new();
+                if let Some(own) = crate::registry::get(&ikey) {
+                    if !own.cluster_id.is_empty() && own.cluster_id != cid_now { continue; }
+                    owner_cid = own.cluster_id;
+                    owner_name = own.cluster_name;
+                }
+                local_instances.push(json!({
+                    "id": inst.id,
+                    "kind": inst.kind,
+                    "name": inst.name,
+                    "runtime": inst.runtime,
+                    "instanceKey": ikey,
+                    "dbPort": inst.host_port,
+                    "containerPort": inst.container_port,
+                    "version": inst.version,
+                    "joined": false,
+                    "role": "secondary",
+                    "isLeader": false,
+                    "ownerClusterId": owner_cid,
+                    "ownerClusterName": owner_name,
+                }));
+            }
+        }
+        // 发现协议加密：摘要字段不再明文出现在 UDP 包里（密钥为产品级，见 security.rs shortcut 说明）。
+        let summary = json!({
             "ip": local_ip(),
             "port": st.port,
+            "agentPort": st.port,
+            "deviceId": st.device_id,
+            "identity": "node",
             "fp": fp,
+            "clusterId": c.cluster_id,
             "clusterName": c.cluster_name,
+            "vip": c.vip_rw,
+            "vipRo": c.vip_ro,
             "hasPassword": !meta.password_hash.is_empty(),
             "phase": c.phase,
             "nodeCount": c.nodes.len(),
+            "instances": local_instances,
             "factory": is_factory(&meta),
             "agentVersion": env!("CARGO_PKG_VERSION"),
         });
+        let reply = json!({
+            "proto": "mssqlha-discover/1",
+            "enc": crate::security::discover_encrypt(&summary.to_string()).unwrap_or_default(),
+        });
         if sock.send_to(reply.to_string().as_bytes(), peer).await.is_ok() {
-            st.push_log(format!("discover reply -> {}", peer.ip())).await;
+            st.push_log("debug", "discover", format!("发现请求应答 -> {}", peer.ip())).await;
         }
     }
 }

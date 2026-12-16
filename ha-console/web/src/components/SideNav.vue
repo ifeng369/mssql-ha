@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { FolderIcon, InfoCircleIcon, ServerIcon, SettingIcon } from 'tdesign-icons-vue-next';
+import { FolderIcon, InfoCircleIcon, ServerIcon, SettingIcon, ToolsIcon } from 'tdesign-icons-vue-next';
 import { navigate, state } from '@/stores/app';
 import type { PageKey } from '@/types';
 import logoUrl from '@/assets/mssqlha.svg';
@@ -7,6 +7,7 @@ import logoUrl from '@/assets/mssqlha.svg';
 const items: Array<{ key: PageKey; label: string; icon: any }> = [
   { key: 'cluster', label: '集群管理', icon: ServerIcon },
   { key: 'files', label: '备份文件', icon: FolderIcon },
+  { key: 'maintenance', label: '维护计划', icon: ToolsIcon },
   { key: 'config', label: '运行日志', icon: SettingIcon },
   { key: 'about', label: '关于应用', icon: InfoCircleIcon },
 ];
