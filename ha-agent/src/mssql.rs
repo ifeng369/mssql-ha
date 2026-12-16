@@ -453,26 +453,6 @@ async fn list_container_instances(rt: &str) -> Vec<crate::model::DbInstance> {
 }
 
 #[cfg(windows)]
-async fn win_cmd(prog: &str, args: &[&str], secs: u64) -> Result<String, String> {
-    let mut c = tokio::process::Command::new(prog);
-    c.args(args);
-    c.creation_flags(0x08000000);
-    let out = tokio::time::timeout(Duration::from_secs(secs), c.output())
-        .await
-        .map_err(|_| format!("{} 执行超时", prog))?
-        .map_err(|e| format!("{} 启动失败：{}", prog, e))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        let tail = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let short: String = tail.chars().rev().take(300).collect::<String>().chars().rev().collect();
-        Err(short.replace('\n', " ").trim().to_string())
-    }
-}
-
-/// 新装 Windows SQL 可能还没启用 TCP 协议：在加入/建集群前自动开启 TCP 并重启服务。
-/// 若端口本来已可连则直接返回，不触碰现有配置。
-#[cfg(windows)]
 #[derive(Clone)]
 struct WinSqlInst {
     svc: String,
@@ -511,41 +491,22 @@ async fn next_free_port(start: u16, used: &std::collections::HashSet<u16>) -> u1
 /// 已启用 TCP 的实例优先保留自身端口；未启用的实例优先用原配置端口（未被占用时），否则自动选空闲端口。
 #[cfg(windows)]
 async fn native_service_configs() -> Vec<WinSqlInst> {
-    let script = "(Get-Service 'MSSQL*' | Where-Object {$_.Status -eq 'Running'}).Name; if (Get-Process sqlservr -ErrorAction SilentlyContinue) { '__PROC_YES__' }";
-    let text = match win_cmd("powershell", &["-NoProfile", "-Command", script], 30).await {
-        Ok(t) => t,
+    let services = match crate::sys::list_sql_services() {
+        Ok(v) => v,
         Err(_) => return Vec::new(),
     };
-    if !text.lines().any(|l| l.trim() == "__PROC_YES__") { return Vec::new(); }
-    let mut services: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && l != "__PROC_YES__").collect();
-    services.sort();
+    if services.is_empty() { return Vec::new(); }
     let mut list: Vec<WinSqlInst> = Vec::new();
     for svc in services {
         let inst = svc.strip_prefix("MSSQL$").unwrap_or("MSSQLSERVER").to_string();
-        let reg = win_cmd("reg", &["query", r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL", "/v", &inst], 15).await;
-        let iid = reg.ok().and_then(|o| {
-            o.lines().find(|l| l.contains("REG_SZ"))
-                .and_then(|l| l.split_whitespace().last().map(|s| s.to_string()))
-                .filter(|s| s.starts_with("MSSQL"))
-        }).unwrap_or_default();
-        if iid.is_empty() { continue; }
+        let iid = crate::sys::reg_get_sz(r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL", &inst).unwrap_or_default();
+        if !iid.starts_with("MSSQL") { continue; }
         let base = format!(r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\{}\MSSQLServer", iid);
         let tcp_key = format!(r"{}\SuperSocketNetLib\Tcp", base);
         let ipall = format!(r"{}\IPAll", tcp_key);
-        let q_port = win_cmd("reg", &["query", &ipall, "/v", "TcpPort"], 15).await.unwrap_or_default();
-        let static_port: u16 = q_port.lines().find(|l| l.contains("REG_SZ"))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|s| s.parse().ok()).unwrap_or(0);
-        let q_dyn = win_cmd("reg", &["query", &ipall, "/v", "TcpDynamicPorts"], 15).await.unwrap_or_default();
-        let dyn_port: u16 = q_dyn.lines().find(|l| l.contains("REG_SZ"))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-        let q_en = win_cmd("reg", &["query", &tcp_key, "/v", "Enabled"], 15).await.unwrap_or_default();
-        let tcp_enabled = q_en.lines().find(|l| l.to_lowercase().contains("reg_dword"))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-            .map(|v| v != 0).unwrap_or(false);
+        let static_port: u16 = crate::sys::reg_get_sz(&ipall, "TcpPort").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let dyn_port: u16 = crate::sys::reg_get_sz(&ipall, "TcpDynamicPorts").and_then(|s| s.split(',').next().and_then(|x| x.trim().parse().ok())).unwrap_or(0);
+        let tcp_enabled = crate::sys::reg_get_dword(&tcp_key, "Enabled").map(|v| v != 0).unwrap_or(false);
         let preferred = if static_port > 0 { static_port } else if dyn_port > 0 { dyn_port } else { 1433 };
         list.push(WinSqlInst {
             svc, inst, base, tcp_key, ipall, preferred, tcp_enabled,
@@ -599,14 +560,14 @@ pub async fn ensure_native_tcp(port: u16) -> Result<Option<u16>, String> {
             }
         };
         let c = &configs[idx];
-        win_cmd("reg", &["add", &c.base, "/v", "LoginMode", "/t", "REG_DWORD", "/d", "2", "/f"], 15).await?;
-        win_cmd("reg", &["add", &c.tcp_key, "/v", "Enabled", "/t", "REG_DWORD", "/d", "1", "/f"], 15).await?;
-        win_cmd("reg", &["add", &c.ipall, "/v", "TcpPort", "/t", "REG_SZ", "/d", &actual.to_string(), "/f"], 15).await?;
-        win_cmd("reg", &["add", &c.ipall, "/v", "TcpDynamicPorts", "/t", "REG_SZ", "/d", "", "/f"], 15).await?;
-        win_cmd("powershell", &["-NoProfile", "-Command", &format!("Restart-Service '{}' -Force", c.svc)], 120).await?;
+        crate::sys::reg_set_dword(&c.base, "LoginMode", 2)?;
+        crate::sys::reg_set_dword(&c.tcp_key, "Enabled", 1)?;
+        crate::sys::reg_set_sz(&c.ipall, "TcpPort", &actual.to_string())?;
+        crate::sys::reg_set_sz(&c.ipall, "TcpDynamicPorts", "")?;
+        crate::sys::restart_service(&c.svc)?;
         let rule = format!("MSSQLHA-{}", actual);
-        let _ = win_cmd("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule)], 15).await;
-        let _ = win_cmd("netsh", &["advfirewall", "firewall", "add", "rule", &format!("name={}", rule), "dir=in", "action=allow", "protocol=TCP", &format!("localport={}", actual)], 30).await;
+        let _ = crate::sys::firewall_delete(&rule);
+        crate::sys::firewall_ensure(&rule, actual)?;
         for _ in 0..30 {
             if tokio::time::timeout(Duration::from_millis(700), TcpStream::connect(("127.0.0.1", actual)))
                 .await.map(|r| r.is_ok()).unwrap_or(false)
@@ -651,13 +612,6 @@ async fn list_native_instances() -> Vec<crate::model::DbInstance> {
 
 #[cfg(not(windows))]
 async fn list_native_instances() -> Vec<crate::model::DbInstance> {
-    let active = tokio::process::Command::new("systemctl")
-        .args(["is-active", "mssql-server"])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !active { return Vec::new(); }
     let port: u16 = std::env::var("MSSQL_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(1433);
     if tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(("127.0.0.1", port)))
         .await.map(|r| r.is_ok()).unwrap_or(false)

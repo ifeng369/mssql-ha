@@ -1,0 +1,800 @@
+//! 系统原生能力封装：Windows 走 Win32/COM API，Linux 走 netlink/DBus，不调用 PowerShell/cmd/reg/netsh/sc/ip/systemctl。
+//! 容器运行时仍使用 podman/docker CLI（由 mssql.rs 直接调用）。
+
+#[cfg(windows)]
+mod imp {
+    use std::net::Ipv4Addr;
+    use std::path::Path;
+    use windows::core::{PCWSTR, PWSTR, BSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, VARIANT_BOOL, ERROR_OBJECT_ALREADY_EXISTS,
+    };
+    use windows::Win32::NetworkManagement::IpHelper::{
+        CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry, FreeMibTable, GetAdaptersAddresses,
+        GetUnicastIpAddressTable, InitializeUnicastIpAddressEntry, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_MULTICAST, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows::Win32::NetworkManagement::WindowsFirewall::{
+        INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NetFwRule, NET_FW_ACTION_ALLOW,
+        NET_FW_IP_PROTOCOL_TCP, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_IN,
+    };
+    use windows::Win32::Networking::WinSock::{
+        IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IN_ADDR, IN_ADDR_0,
+        SOCKADDR_IN, SOCKADDR_INET,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, ControlService, CreateServiceW, DeleteService, EnumServicesStatusExW,
+        OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW,
+        SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
+        SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+        SERVICE_STOPPED, SERVICE_WIN32, SERVICE_WIN32_OWN_PROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn pcwstr(s: &[u16]) -> PCWSTR {
+        PCWSTR(s.as_ptr())
+    }
+
+    unsafe fn pwstr_string(p: PWSTR) -> String {
+        if p.0.is_null() { return String::new(); }
+        p.to_string().unwrap_or_default()
+    }
+
+    fn ipv4_from_sockaddr(sa: &windows::Win32::Networking::WinSock::SOCKET_ADDRESS) -> Option<Ipv4Addr> {
+        if sa.lpSockaddr.is_null() { return None; }
+        unsafe {
+            let s = &*(sa.lpSockaddr as *const SOCKADDR_IN);
+            if s.sin_family != AF_INET { return None; }
+            Some(Ipv4Addr::from(s.sin_addr.S_un.S_addr.to_ne_bytes()))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Adapter {
+        if_index: u32,
+        luid: NET_LUID_LH,
+        ips: [Option<(Ipv4Addr, u8)>; 16],
+        ip_count: usize,
+    }
+
+    fn adapters() -> Vec<Adapter> {
+        let mut size = 0u32;
+        let flags = windows::Win32::NetworkManagement::IpHelper::GET_ADAPTERS_ADDRESSES_FLAGS(
+            GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0,
+        );
+        let flags = windows::Win32::NetworkManagement::IpHelper::GET_ADAPTERS_ADDRESSES_FLAGS(
+            flags.0 | windows::Win32::NetworkManagement::IpHelper::GAA_FLAG_INCLUDE_PREFIX.0,
+        );
+        unsafe {
+            let _ = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, None, &mut size);
+        }
+        if size == 0 { return Vec::new(); }
+        let mut buf = vec![0u8; size as usize];
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut size,
+            )
+        };
+        if ret != 0 { return Vec::new(); }
+        let mut out = Vec::new();
+        unsafe {
+            let mut p = buf.as_ptr() as *const windows::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
+            while !p.is_null() {
+                let a = &*p;
+                let if_index = a.Anonymous1.Anonymous.IfIndex;
+                let mut ips = [None; 16];
+                let mut n = 0usize;
+                let mut u = a.FirstUnicastAddress;
+                while !u.is_null() && n < ips.len() {
+                    let ua = &*u;
+                    if let Some(ip) = ipv4_from_sockaddr(&ua.Address) {
+                        ips[n] = Some((ip, ua.OnLinkPrefixLength));
+                        n += 1;
+                    }
+                    u = ua.Next;
+                }
+                out.push(Adapter { if_index, luid: a.Luid, ips, ip_count: n });
+                p = a.Next;
+            }
+        }
+        out
+    }
+
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+        let mut out = Vec::new();
+        for a in adapters() {
+            for item in a.ips.iter().take(a.ip_count).flatten() {
+                let (ip, plen) = *item;
+                if ip.is_loopback() || ip.octets()[0] == 169 && ip.octets()[1] == 254 { continue; }
+                if !out.iter().any(|(x, _)| *x == ip) { out.push((ip, plen)); }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn mask_to_prefix(mask: &str) -> u8 {
+        let Ok(ip) = mask.trim().parse::<Ipv4Addr>() else { return 24; };
+        let bits = u32::from(ip);
+        bits.leading_ones() as u8
+    }
+
+    fn adapter_for_primary() -> Option<Adapter> {
+        let primary = crate::rpc::local_ip();
+        if let Ok(ip) = primary.parse::<Ipv4Addr>() {
+            if let Some(a) = adapters().into_iter().find(|a| a.ips.iter().take(a.ip_count).flatten().any(|(x, _)| *x == ip)) {
+                return Some(a);
+            }
+        }
+        adapters().into_iter().find(|a| a.ip_count > 0)
+    }
+
+    fn unicast_has(vip: Ipv4Addr) -> bool {
+        unsafe {
+            let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+            let ret = GetUnicastIpAddressTable(AF_INET, &mut table);
+            if ret.0 != 0 || table.is_null() { return false; }
+            let n = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table) as *const MIB_UNICASTIPADDRESS_ROW, n);
+            let found = rows.iter().any(|r| Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()) == vip);
+            FreeMibTable(table as *const core::ffi::c_void);
+            found
+        }
+    }
+
+    fn vip_exists_preferred(vip: Ipv4Addr, if_index: u32) -> bool {
+        unsafe {
+            let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+            let ret = GetUnicastIpAddressTable(AF_INET, &mut table);
+            if ret.0 != 0 || table.is_null() { return false; }
+            let n = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table) as *const MIB_UNICASTIPADDRESS_ROW, n);
+            let found = rows.iter().any(|r| {
+                r.InterfaceIndex == if_index
+                    && Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()) == vip
+                    && r.DadState == IpDadStatePreferred
+            });
+            FreeMibTable(table as *const core::ffi::c_void);
+            found
+        }
+    }
+
+    pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {
+        let vip_ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
+        if vip_ip.is_loopback() || vip_ip.is_broadcast() { return Err("VIP 不能是回环或广播地址".into()); }
+        let Some(ad) = adapter_for_primary() else { return Err("无法找到承载主地址的网卡".into()); };
+        if unicast_has(vip_ip) { return Ok(format!("VIP {} 已存在", vip_ip)); }
+        let prefix = mask_to_prefix(mask);
+        let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+        unsafe { InitializeUnicastIpAddressEntry(&mut row); }
+        row.InterfaceLuid = ad.luid;
+        row.InterfaceIndex = ad.if_index;
+        let mut sin = SOCKADDR_IN::default();
+        sin.sin_family = AF_INET;
+        sin.sin_addr = IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(vip_ip.octets()) } };
+        row.Address = SOCKADDR_INET { Ipv4: sin };
+        row.PrefixOrigin = IpPrefixOriginManual;
+        row.SuffixOrigin = IpSuffixOriginManual;
+        row.OnLinkPrefixLength = prefix;
+        row.ValidLifetime = u32::MAX;
+        row.PreferredLifetime = u32::MAX;
+        row.SkipAsSource = true;
+        row.DadState = IpDadStatePreferred;
+        let ret = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if ret.0 != 0 && ret != ERROR_OBJECT_ALREADY_EXISTS {
+            return Err(format!("CreateUnicastIpAddressEntry 失败：Win32 错误 {}", ret.0));
+        }
+        for _ in 0..30 {
+            if vip_exists_preferred(vip_ip, ad.if_index) {
+                return Ok(format!("已绑定 VIP {} 到接口 {}", vip_ip, ad.if_index));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Err(format!("VIP {} 已添加但未进入 Preferred 状态", vip_ip))
+    }
+
+    pub fn unbind_vip(vip: &str) -> Result<String, String> {
+        let vip_ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
+        let mut removed = 0usize;
+        unsafe {
+            let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+            let ret = GetUnicastIpAddressTable(AF_INET, &mut table);
+            if ret.0 != 0 || table.is_null() { return Err(format!("GetUnicastIpAddressTable 失败：{}", ret.0)); }
+            let n = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table) as *const MIB_UNICASTIPADDRESS_ROW, n);
+            let targets: Vec<MIB_UNICASTIPADDRESS_ROW> = rows.iter()
+                .filter(|r| r.Address.Ipv4.sin_family == AF_INET
+                    && Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()) == vip_ip)
+                .copied().collect();
+            FreeMibTable(table as *const core::ffi::c_void);
+            for r in targets {
+                let err = DeleteUnicastIpAddressEntry(&r);
+                if err.0 == 0 { removed += 1; }
+                else if removed == 0 { return Err(format!("DeleteUnicastIpAddressEntry 失败：Win32 错误 {}", err.0)); }
+            }
+        }
+        if removed == 0 { Ok(format!("VIP {} 不存在（无需解绑）", vip_ip)) }
+        else { Ok(format!("已解绑 VIP {}（{} 个地址项）", vip_ip, removed)) }
+    }
+
+    pub fn list_sql_services() -> Result<Vec<String>, String> {
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
+                .map_err(|e| format!("打开 SCM 失败：{}", e))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut needed = 0u32;
+            let mut returned = 0u32;
+            let res = EnumServicesStatusExW(
+                scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+                Some(&mut buf), &mut needed, &mut returned, None, PCWSTR::null());
+            let _ = CloseServiceHandle(scm);
+            if let Err(e) = res {
+                if e.code().0 as u32 != 234 { return Err(format!("枚举服务失败：{}", e)); }
+            }
+            let ptr = buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW;
+            let mut out = Vec::new();
+            for i in 0..(returned as usize) {
+                let s = pwstr_string((*ptr.add(i)).lpServiceName);
+                let up = s.to_ascii_uppercase();
+                if up == "MSSQLSERVER" || up.starts_with("MSSQL$") { out.push(s); }
+            }
+            out.sort();
+            Ok(out)
+        }
+    }
+
+    fn service_state(svc: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS, String> {
+        unsafe {
+            let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>() + 16];
+            let mut needed = 0u32;
+            QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed)
+                .map_err(|e| format!("查询服务状态失败：{}", e))?;
+            Ok(*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS))
+        }
+    }
+
+    pub fn restart_service(name: &str) -> Result<(), String> {
+        let wname = wide(name);
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map_err(|e| format!("打开 SCM 失败：{}", e))?;
+            let svc = OpenServiceW(scm, pcwstr(&wname), SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS)
+                .map_err(|e| { let _ = CloseServiceHandle(scm); format!("打开服务 {} 失败：{}", name, e) })?;
+            let mut status = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+            let mut stopped = false;
+            for _ in 0..120 {
+                match service_state(svc) {
+                    Ok(p) if p.dwCurrentState == SERVICE_STOPPED => { stopped = true; break; }
+                    Ok(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    Err(_) => break,
+                }
+            }
+            if !stopped {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+                return Err(format!("服务 {} 停止超时", name));
+            }
+            if let Err(e) = StartServiceW(svc, None) {
+                if e.code().0 as u32 != 1056 {
+                    let _ = CloseServiceHandle(svc);
+                    let _ = CloseServiceHandle(scm);
+                    return Err(format!("启动服务 {} 失败：{}", name, e));
+                }
+            }
+            let mut running = false;
+            for _ in 0..120 {
+                match service_state(svc) {
+                    Ok(p) if p.dwCurrentState == SERVICE_RUNNING => { running = true; break; }
+                    Ok(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    Err(_) => break,
+                }
+            }
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            if running { Ok(()) } else { Err(format!("服务 {} 启动超时", name)) }
+        }
+    }
+
+    pub fn service_install(name: &str, display: &str, exe: &str, port: u16) -> Result<(), String> {
+        let wname = wide(name);
+        let wdisplay = wide(display);
+        let bin = format!("\"{}\" serve --port {}", exe, port);
+        let wbin = wide(&bin);
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), windows::Win32::System::Services::SC_MANAGER_ALL_ACCESS)
+                .map_err(|e| format!("打开 SCM 失败（需管理员权限）：{}", e))?;
+            if let Ok(old) = OpenServiceW(scm, pcwstr(&wname), SERVICE_STOP | SERVICE_QUERY_STATUS | 0x00010000) {
+                let mut ss = SERVICE_STATUS::default();
+                let _ = ControlService(old, SERVICE_CONTROL_STOP, &mut ss);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = DeleteService(old);
+                let _ = CloseServiceHandle(old);
+            }
+            let svc = CreateServiceW(
+                scm, pcwstr(&wname), pcwstr(&wdisplay), SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                pcwstr(&wbin), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null())
+                .map_err(|e| { let _ = CloseServiceHandle(scm); format!("创建 Windows 服务失败：{}", e) })?;
+            let start = StartServiceW(svc, None);
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            if let Err(e) = start {
+                if e.code().0 as u32 != 1056 { return Err(format!("启动 Windows 服务失败：{}", e)); }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn service_uninstall(name: &str) -> Result<(), String> {
+        let wname = wide(name);
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map_err(|e| format!("打开 SCM 失败（需管理员权限）：{}", e))?;
+            let svc = OpenServiceW(scm, pcwstr(&wname), SERVICE_STOP | SERVICE_QUERY_STATUS | 0x00010000)
+                .map_err(|e| { let _ = CloseServiceHandle(scm); format!("打开服务 {} 失败：{}", name, e) })?;
+            let mut ss = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut ss);
+            let _ = DeleteService(svc).map_err(|e| format!("删除 Windows 服务失败：{}", e));
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            Ok(())
+        }
+    }
+
+    pub fn firewall_ensure(name: &str, port: u16) -> Result<(), String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
+                .map_err(|e| format!("创建防火墙策略对象失败：{}", e))?;
+            let rules: INetFwRules = policy.Rules().map_err(|e| format!("读取防火墙规则失败：{}", e))?;
+            let _ = rules.Remove(&BSTR::from(name));
+            let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_ALL)
+                .map_err(|e| format!("创建防火墙规则对象失败：{}", e))?;
+            rule.SetName(&BSTR::from(name)).map_err(|e| e.to_string())?;
+            rule.SetDescription(&BSTR::from("MssqlHA allow TCP")).map_err(|e| e.to_string())?;
+            rule.SetProtocol(NET_FW_IP_PROTOCOL_TCP.0).map_err(|e| e.to_string())?;
+            rule.SetLocalPorts(&BSTR::from(port.to_string())).map_err(|e| e.to_string())?;
+            rule.SetDirection(NET_FW_RULE_DIR_IN).map_err(|e| e.to_string())?;
+            rule.SetProfiles(NET_FW_PROFILE2_ALL.0).map_err(|e| e.to_string())?;
+            rule.SetAction(NET_FW_ACTION_ALLOW).map_err(|e| e.to_string())?;
+            rule.SetEnabled(VARIANT_BOOL(-1)).map_err(|e| e.to_string())?;
+            rules.Add(&rule).map_err(|e| format!("添加防火墙规则失败：{}", e))?;
+            Ok(())
+        }
+    }
+
+    pub fn firewall_delete(name: &str) -> Result<(), String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
+                .map_err(|e| format!("创建防火墙策略对象失败：{}", e))?;
+            let rules = policy.Rules().map_err(|e| e.to_string())?;
+            let _ = rules.Remove(&BSTR::from(name));
+            Ok(())
+        }
+    }
+
+    fn reg_path(path: &str) -> &str {
+        path.trim_start_matches("HKLM\\").trim_start_matches("HKEY_LOCAL_MACHINE\\").trim_start_matches("HKLM\\")
+    }
+
+    pub fn reg_get_sz(path: &str, value: &str) -> Option<String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let key = hklm.open_subkey_with_flags(reg_path(path), KEY_READ).ok()?;
+        key.get_value::<String, _>(value).ok()
+    }
+
+    pub fn reg_get_dword(path: &str, value: &str) -> Option<u32> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let key = hklm.open_subkey_with_flags(reg_path(path), KEY_READ).ok()?;
+        key.get_value::<u32, _>(value).ok()
+    }
+
+    pub fn reg_set_sz(path: &str, value: &str, data: &str) -> Result<(), String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let (key, _) = hklm.create_subkey(reg_path(path)).map_err(|e| format!("打开/创建注册表项 {} 失败：{}", path, e))?;
+        key.set_value(value, &data.to_string()).map_err(|e| format!("写注册表 {}\\{} 失败：{}", path, value, e))
+    }
+
+    pub fn reg_set_dword(path: &str, value: &str, data: u32) -> Result<(), String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let (key, _) = hklm.create_subkey(reg_path(path)).map_err(|e| format!("打开/创建注册表项 {} 失败：{}", path, e))?;
+        key.set_value(value, &data).map_err(|e| format!("写注册表 {}\\{} 失败：{}", path, value, e))
+    }
+
+    pub fn detached_command(exe: &Path) -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new(exe);
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        c
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::net::Ipv4Addr;
+
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> { linux_net::local_ipv4s_with_prefix() }
+    pub fn local_ipv4s() -> Vec<String> { local_ipv4s_with_prefix().into_iter().map(|(ip, _)| ip.to_string()).collect() }
+    pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> { linux_net::bind_vip(vip, mask) }
+    pub fn unbind_vip(vip: &str) -> Result<String, String> { linux_net::unbind_vip(vip) }
+    pub fn list_sql_services() -> Result<Vec<String>, String> { Ok(vec!["mssql-server".into()]) }
+    pub fn restart_service(name: &str) -> Result<(), String> { systemd_restart(name) }
+    pub fn stop_service(name: &str) -> Result<(), String> { systemd_stop(name) }
+    pub fn service_install(name: &str, display: &str, exe: &str, port: u16) -> Result<(), String> {
+        let unit_path = format!("/etc/systemd/system/{}.service", name);
+        let unit = format!(
+            "[Unit]\nDescription={}\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --port {}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
+            display, exe, port);
+        std::fs::write(&unit_path, unit).map_err(|e| format!("写 systemd 单元失败（需 root 权限）：{}", e))?;
+        systemd_reload()?;
+        systemd_enable_now(name)?;
+        Ok(())
+    }
+    pub fn service_uninstall(name: &str) -> Result<(), String> {
+        let _ = systemd_disable_now(name);
+        let unit_path = format!("/etc/systemd/system/{}.service", name);
+        match std::fs::remove_file(&unit_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("删除 systemd 单元失败（需 root 权限）：{}", e)),
+        }
+        let _ = systemd_reload();
+        Ok(())
+    }
+    pub fn firewall_ensure(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
+    pub fn firewall_delete(_name: &str) -> Result<(), String> { Ok(()) }
+    pub fn reg_get_sz(_path: &str, _value: &str) -> Option<String> { None }
+    pub fn reg_get_dword(_path: &str, _value: &str) -> Option<u32> { None }
+    pub fn reg_set_sz(_path: &str, _value: &str, _data: &str) -> Result<(), String> { Err("Linux 不支持注册表".into()) }
+    pub fn reg_set_dword(_path: &str, _value: &str, _data: u32) -> Result<(), String> { Err("Linux 不支持注册表".into()) }
+    pub fn pid_alive(pid: u32) -> bool {
+        if pid == 0 { return false; }
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+    pub fn detached_command(exe: &std::path::Path) -> std::process::Command { std::process::Command::new(exe) }
+
+    fn systemd_restart(name: &str) -> Result<(), String> { dbus_systemd::call_unit("RestartUnit", name) }
+    fn systemd_stop(name: &str) -> Result<(), String> { dbus_systemd::call_unit("StopUnit", name) }
+    fn systemd_reload() -> Result<(), String> { dbus_systemd::reload() }
+    fn systemd_enable_now(name: &str) -> Result<(), String> {
+        dbus_systemd::enable_unit(name)?;
+        let _ = dbus_systemd::call_unit("StartUnit", name);
+        Ok(())
+    }
+    fn systemd_disable_now(name: &str) -> Result<(), String> {
+        let _ = dbus_systemd::call_unit("StopUnit", name);
+        dbus_systemd::disable_unit(name)
+    }
+
+    mod linux_net {
+        use std::net::Ipv4Addr;
+
+        pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+            unsafe {
+                let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+                if libc::getifaddrs(&mut ifap) != 0 { return Vec::new(); }
+                let mut out = Vec::new();
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16 {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        let mask = if !ifa.ifa_netmask.is_null() {
+                            let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                            u32::from_be(m.sin_addr.s_addr).count_ones() as u8
+                        } else { 24 };
+                        if !ip.is_loopback() && !(ip.octets()[0] == 169 && ip.octets()[1] == 254) {
+                            out.push((ip, mask));
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+                out.sort();
+                out.dedup();
+                out
+            }
+        }
+
+        fn find_ifaddr(target: Ipv4Addr) -> Option<(u32, u8)> {
+            unsafe {
+                let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+                if libc::getifaddrs(&mut ifap) != 0 { return None; }
+                let mut cur = ifap;
+                let mut found = None;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if found.is_none() && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null()
+                        && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16
+                    {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if ip == target {
+                            let idx = libc::if_nametoindex(ifa.ifa_name);
+                            let prefix = if !ifa.ifa_netmask.is_null() {
+                                let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                                u32::from_be(m.sin_addr.s_addr).count_ones() as u8
+                            } else { 24 };
+                            if idx != 0 { found = Some((idx, prefix)); }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+                found
+            }
+        }
+
+        fn netlink_addr(vip: Ipv4Addr, prefix: u8, if_index: u32, add: bool) -> Result<(), String> {
+            unsafe {
+                let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE);
+                if fd < 0 { return Err(format!("netlink socket 失败：{}", std::io::Error::last_os_error())); }
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct nlmsghdr { len: u32, ty: u16, flags: u16, seq: u32, pid: u32 }
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct ifaddrmsg { family: u8, prefixlen: u8, flags: u8, scope: u8, index: u32 }
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct rtattr { len: u16, ty: u16 }
+                const NLM_F_REQUEST: u16 = 1;
+                const NLM_F_ACK: u16 = 4;
+                const NLM_F_CREATE: u16 = 0x400;
+                const NLM_F_REPLACE: u16 = 0x100;
+                const NLMSG_ERROR: u16 = 2;
+                const IFA_LOCAL: u16 = 2;
+                const IFA_ADDRESS: u16 = 1;
+                const RTM_NEWADDR: u16 = 20;
+                const RTM_DELADDR: u16 = 21;
+                let mut buf = [0u8; 128];
+                let hdr = buf.as_mut_ptr() as *mut nlmsghdr;
+                ptr_set(&mut buf, 0, nlmsghdr { len: 0, ty: if add { RTM_NEWADDR } else { RTM_DELADDR },
+                    flags: NLM_F_REQUEST | NLM_F_ACK | if add { NLM_F_CREATE | NLM_F_REPLACE } else { 0 }, seq: 1, pid: 0 });
+                let off_ifa = 16usize;
+                ptr_set(&mut buf, off_ifa, ifaddrmsg { family: libc::AF_INET as u8, prefixlen: prefix, flags: 0, scope: 0, index: if_index });
+                let mut off = off_ifa + 8;
+                let addr_be = u32::from_ne_bytes(vip.octets());
+                let attr_len = 4 + 4;
+                // IFA_LOCAL
+                ptr_write(&mut buf, off, rtattr { len: attr_len as u16, ty: IFA_LOCAL });
+                off += 4;
+                ptr_write(&mut buf, off, addr_be);
+                off += 4;
+                // IFA_ADDRESS
+                ptr_write(&mut buf, off, rtattr { len: attr_len as u16, ty: IFA_ADDRESS });
+                off += 4;
+                ptr_write(&mut buf, off, addr_be);
+                off += 4;
+                (*hdr).len = off as u32;
+                let mut sa: libc::sockaddr_nl = std::mem::zeroed();
+                sa.nl_family = libc::AF_NETLINK as u16;
+                let sent = libc::sendto(fd, buf.as_ptr() as *const _, off, 0, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_nl>() as u32);
+                let mut result = Err("发送 netlink 消息失败".to_string());
+                if sent >= 0 {
+                    let mut rbuf = [0u8; 512];
+                    let n = libc::recv(fd, rbuf.as_mut_ptr() as *mut _, rbuf.len(), 0);
+                    if n >= 20 {
+                        let rh = &*(rbuf.as_ptr() as *const nlmsghdr);
+                        if rh.ty == NLMSG_ERROR {
+                            let code = *((rbuf.as_ptr().add(16)) as *const i32);
+                            result = if code == 0 { Ok(()) } else if !add && (code == -libc::EEXIST || code == -libc::EADDRNOTAVAIL) { Ok(()) } else { Err(format!("netlink 错误码 {}", code)) };
+                        } else { result = Ok(()); }
+                    }
+                }
+                libc::close(fd);
+                result
+            }
+        }
+        unsafe fn ptr_set<T>(buf: &mut [u8], off: usize, val: T) { std::ptr::write_unaligned(buf.as_mut_ptr().add(off) as *mut T, val); }
+        unsafe fn ptr_write<T: Copy>(buf: &mut [u8], off: usize, val: T) { std::ptr::write_unaligned(buf.as_mut_ptr().add(off) as *mut T, val); }
+
+        pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {
+            let ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
+            if ip.is_loopback() || ip.is_broadcast() { return Err("VIP 不能是回环或广播地址".into()); }
+            let prefix = mask.parse::<Ipv4Addr>().map(|m| u32::from(m).leading_ones() as u8).unwrap_or(24);
+            let primary = crate::rpc::local_ip().parse::<Ipv4Addr>().ok()
+                .and_then(find_ifaddr)
+                .or_else(|| find_ifaddr(Ipv4Addr::new(127, 0, 0, 1)))
+                .or_else(|| {
+                    // 兜底：取任意非回环地址所在接口
+                    unsafe {
+                        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+                        if libc::getifaddrs(&mut ifap) != 0 { return None; }
+                        let mut cur = ifap;
+                        let mut found = None;
+                        while !cur.is_null() {
+                            let ifa = &*cur;
+                            if found.is_none() && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null()
+                                && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16 {
+                                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                                let idx = libc::if_nametoindex(ifa.ifa_name);
+                                if idx != 0 && !ip.is_loopback() { found = Some((idx, 24)); }
+                            }
+                            cur = ifa.ifa_next;
+                        }
+                        libc::freeifaddrs(ifap);
+                        found
+                    }
+                });
+            let Some((idx, _)) = primary else { return Err("无法识别主网卡".into()); };
+            netlink_addr(ip, prefix, idx, true)?;
+            Ok(format!("已绑定 VIP {} 到接口 {}", ip, idx))
+        }
+        pub fn unbind_vip(vip: &str) -> Result<String, String> {
+            let ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
+            let Some((idx, prefix)) = find_ifaddr(ip) else { return Ok(format!("VIP {} 不存在（无需解绑）", ip)); };
+            netlink_addr(ip, prefix, idx, false)?;
+            Ok(format!("已解绑 VIP {}", ip))
+        }
+    }
+
+    mod dbus_systemd {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        fn write_str(body: &mut Vec<u8>, s: &str) {
+            let b = s.as_bytes();
+            body.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            body.extend_from_slice(b);
+            body.push(0);
+        }
+        fn align(v: &mut Vec<u8>, n: usize) { while v.len() % n != 0 { v.push(0); } }
+        fn field(out: &mut Vec<u8>, code: u8, sig: &str, value: &[u8]) {
+            align(out, 8);
+            out.push(code);
+            out.push(sig.len() as u8);
+            out.extend_from_slice(sig.as_bytes());
+            out.push(0);
+            if sig == "s" || sig == "o" {
+                let s = String::from_utf8_lossy(value);
+                align(out, 4);
+                write_str(out, &s);
+            } else if sig == "g" {
+                out.push(value.len() as u8);
+                out.extend_from_slice(value);
+                out.push(0);
+            } else { out.extend_from_slice(value); }
+        }
+        fn call(dest: &str, path: &str, iface: &str, member: &str, body: &[u8], sig: &str) -> Result<(), String> {
+            let mut s = UnixStream::connect("/run/dbus/system_bus_socket").map_err(|e| format!("连接 D-Bus 失败：{}", e))?;
+            let uid = unsafe { libc::geteuid() };
+            let hex: String = uid.to_string().as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
+            s.write_all(format!("\0AUTH EXTERNAL {}\r\n", hex).as_bytes()).map_err(|e| e.to_string())?;
+            let mut r = [0u8; 128];
+            let n = s.read(&mut r).map_err(|e| e.to_string())?;
+            if !String::from_utf8_lossy(&r[..n]).starts_with("OK") { return Err("D-Bus 认证失败".into()); }
+            s.write_all(b"BEGIN\r\n").map_err(|e| e.to_string())?;
+            let mut fields = Vec::new();
+            field(&mut fields, 1, "o", path.as_bytes());
+            field(&mut fields, 2, "s", iface.as_bytes());
+            field(&mut fields, 3, "s", member.as_bytes());
+            field(&mut fields, 6, "s", dest.as_bytes());
+            if !sig.is_empty() && !sig.starts_with("(") { field(&mut fields, 8, "g", sig.as_bytes()); }
+            let mut msg = Vec::new();
+            msg.push(b'l'); msg.push(1); msg.push(0); msg.push(1);
+            msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&1u32.to_le_bytes());
+            msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&fields);
+            align(&mut msg, 8);
+            msg.extend_from_slice(body);
+            s.write_all(&msg).map_err(|e| e.to_string())?;
+            let mut hdr = [0u8; 16];
+            s.read_exact(&mut hdr).map_err(|_| "D-Bus 无响应".to_string())?;
+            let mtype = hdr[1];
+            if mtype == 3 { return Err("systemd 拒绝请求".into()); }
+            Ok(())
+        }
+        pub fn reload() -> Result<(), String> {
+            call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Reload", &[], "")
+        }
+        fn unit_call(member: &str, unit: &str) -> Result<(), String> {
+            let mut body = Vec::new();
+            align(&mut body, 4); write_str(&mut body, unit);
+            align(&mut body, 4); write_str(&mut body, "replace");
+            call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", member, &body, "ss")
+        }
+        pub fn call_unit(member: &str, unit: &str) -> Result<(), String> {
+            let full = if unit.ends_with(".service") { unit.to_string() } else { format!("{}.service", unit) };
+            unit_call(member, &full)
+        }
+        pub fn enable_unit(unit: &str) -> Result<(), String> {
+            let full = if unit.ends_with(".service") { unit.to_string() } else { format!("{}.service", unit) };
+            let mut body = Vec::new();
+            let arr_start = body.len();
+            body.extend_from_slice(&0u32.to_le_bytes());
+            let mut arr = Vec::new();
+            align(&mut arr, 4); write_str(&mut arr, &full);
+            let len = arr.len() as u32;
+            body[arr_start..arr_start + 4].copy_from_slice(&len.to_le_bytes());
+            body.extend_from_slice(&arr);
+            body.extend_from_slice(&[0u8, 0u8]);
+            call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "EnableUnitFiles", &body, "asbb")
+        }
+        pub fn disable_unit(unit: &str) -> Result<(), String> {
+            let full = if unit.ends_with(".service") { unit.to_string() } else { format!("{}.service", unit) };
+            let mut body = Vec::new();
+            let arr_start = body.len();
+            body.extend_from_slice(&0u32.to_le_bytes());
+            let mut arr = Vec::new();
+            align(&mut arr, 4); write_str(&mut arr, &full);
+            let len = arr.len() as u32;
+            body[arr_start..arr_start + 4].copy_from_slice(&len.to_le_bytes());
+            body.extend_from_slice(&arr);
+            body.push(0u8);
+            call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "DisableUnitFiles", &body, "asb")
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod imp {
+    use std::net::Ipv4Addr;
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> { Vec::new() }
+    pub fn local_ipv4s() -> Vec<String> { Vec::new() }
+    pub fn bind_vip(_vip: &str, _mask: &str) -> Result<String, String> { Err("当前平台不支持 VIP 绑定".into()) }
+    pub fn unbind_vip(_vip: &str) -> Result<String, String> { Err("当前平台不支持 VIP 解绑".into()) }
+    pub fn list_sql_services() -> Result<Vec<String>, String> { Err("当前平台不支持服务枚举".into()) }
+    pub fn restart_service(_name: &str) -> Result<(), String> { Err("当前平台不支持服务重启".into()) }
+    pub fn stop_service(_name: &str) -> Result<(), String> { Err("当前平台不支持服务停止".into()) }
+    pub fn service_install(_name: &str, _display: &str, _exe: &str, _port: u16) -> Result<(), String> { Err("当前平台不支持服务安装".into()) }
+    pub fn service_uninstall(_name: &str) -> Result<(), String> { Err("当前平台不支持服务卸载".into()) }
+    pub fn firewall_ensure(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
+    pub fn firewall_delete(_name: &str) -> Result<(), String> { Ok(()) }
+    pub fn reg_get_sz(_path: &str, _value: &str) -> Option<String> { None }
+    pub fn reg_get_dword(_path: &str, _value: &str) -> Option<u32> { None }
+    pub fn reg_set_sz(_path: &str, _value: &str, _data: &str) -> Result<(), String> { Err("当前平台不支持注册表".into()) }
+    pub fn reg_set_dword(_path: &str, _value: &str, _data: u32) -> Result<(), String> { Err("当前平台不支持注册表".into()) }
+    pub fn pid_alive(_pid: u32) -> bool { false }
+    pub fn detached_command(exe: &std::path::Path) -> std::process::Command { std::process::Command::new(exe) }
+}
+
+pub use imp::*;
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn enumerate_ipv4_works() {
+        let ips = local_ipv4s_with_prefix();
+        assert!(!ips.is_empty(), "应能枚举本机 IPv4");
+        assert!(ips.iter().all(|(ip, p)| !ip.is_loopback() && *p >= 1 && *p <= 32));
+    }
+
+    #[test]
+    #[ignore]
+    fn firewall_roundtrip() {
+        firewall_ensure("MSSQLHA-CODEX-TEST", 59999).expect("add firewall rule");
+        firewall_delete("MSSQLHA-CODEX-TEST").expect("delete firewall rule");
+    }
+}

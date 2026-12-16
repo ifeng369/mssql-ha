@@ -21,3 +21,14 @@ tokio = { version = "1", features = ["full"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 rustls = "0.23"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"

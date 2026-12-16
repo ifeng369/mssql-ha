@@ -238,8 +238,8 @@ pub async fn apply_pkg(
     }
     st.push_log("info", "update", format!("更新已移交 ha-updater（目标版本 {}）：本进程即将退出，稍后以新版本归来", version)).await;
     // detached 拉起 updater，把接力棒交出去；本进程退出后 updater 才动手
-    let mut cmd = std::process::Command::new("cmd.exe");
-    cmd.args(["/c", "start", "", &updater.to_string_lossy()]);
+    let mut cmd = crate::sys::detached_command(&updater);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     cmd.arg("--exe").arg(&current_exe)
         .arg("--new").arg(&path)
         .arg("--sha").arg(sha.trim())
@@ -252,20 +252,7 @@ pub async fn apply_pkg(
         cmd.arg("--updater-new").arg(updater_file.trim())
             .arg("--updater-sha").arg(updater_sha.trim());
     }
-    #[cfg(windows)]
     cmd.spawn().map_err(|e| format!("拉起升级程序失败：{}", e))?;
-    #[cfg(not(windows))]
-    std::process::Command::new(&updater)
-        .arg("--exe").arg(&current_exe)
-        .arg("--new").arg(&path)
-        .arg("--sha").arg(sha.trim())
-        .arg("--port").arg(st.port.to_string())
-        .arg("--pid").arg(std::process::id().to_string())
-        .arg("--data-dir").arg(&st.data_dir)
-        .arg("--version").arg(version)
-        .arg("--result").arg(&result_path)
-        .spawn()
-        .map_err(|e| format!("拉起升级程序失败：{}", e))?;
     // 给 updater 一点时间完成 detached，再退出（避免父子进程树连带）
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     std::process::exit(0);

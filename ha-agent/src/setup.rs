@@ -1,10 +1,7 @@
-//! 手动安装的 MSSQL 自动配置：混合验证+TCP+重启+防火墙，最后按Ha用户设密码/建账户并验登录。
-//!
-//! - 容器模式：账户/TCP 出厂即开，跳过系统配置，直接验登录。
-//! - Windows 原生：注册表开混合验证 + TCP，重启服务，内置 TDS 访问（Windows 本机身份）设 SA 或新建登录，netsh 放行。
-//! - Linux 原生：sa 用 mssql-conf 设密码 + 重启服务（尽力而为，逐项上报）；非 sa 只验现成账户。
-//! - 密码只进内存，不记日志不回传；复杂度由 SQL Server 自己校验，失败原样上报。
+//! 手动安装的 MSSQL 自动配置：混合验证+TCP+重启+防火墙，最后按 Ha 用户设密码/建账户并验登录。
+//! Windows 走 Win32 注册表/SCM/防火墙 COM API；Linux 直接执行 mssql-conf 并通过 systemd D-Bus 重启；不依赖 shell。
 
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::model::{MssqlSetupReport, SetupStep};
@@ -13,25 +10,11 @@ fn step(id: &str, ok: bool, message: String) -> SetupStep {
     SetupStep { id: id.into(), ok, message }
 }
 
-/// 跑一条命令（Windows 下隐藏窗口），超时/非零退出按失败计；成功返回 stdout（trim 后）
-async fn run(prog: &str, args: &[&str], secs: u64) -> Result<String, String> {
-    let mut c = tokio::process::Command::new(prog);
-    c.args(args);
-    #[cfg(windows)]
-    {
-        c.creation_flags(0x08000000);
-    }
-    let out = tokio::time::timeout(Duration::from_secs(secs), c.output())
+async fn restart_service(name: &str) -> Result<(), String> {
+    let name = name.to_string();
+    tokio::task::spawn_blocking(move || crate::sys::restart_service(&name))
         .await
-        .map_err(|_| format!("{} 执行超时（{}s）", prog, secs))?
-        .map_err(|e| format!("{} 启动失败：{}", prog, e))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        let tail = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let short: String = tail.chars().rev().take(300).collect::<String>().chars().rev().collect();
-        Err(short.replace('\n', " ").trim().to_string())
-    }
+        .map_err(|e| format!("重启服务任务失败：{}", e))?
 }
 
 pub async fn run_setup(login: &str, sa_password: &str, port: u16, sa_current: Option<&str>) -> MssqlSetupReport {
@@ -44,7 +27,7 @@ pub async fn run_setup(login: &str, sa_password: &str, port: u16, sa_current: Op
         steps.push(step(
             "mode",
             true,
-            format!("容器模式（{}）：账户/TCP 出厂即开，跳过系统配置，直接验登录", rt),
+            format!("容器模式：{} 入站端口/TCP 由容器运行时配置，跳过系统级配置，直接验登录", rt),
         ));
         port
     } else if cfg!(windows) {
@@ -53,13 +36,10 @@ pub async fn run_setup(login: &str, sa_password: &str, port: u16, sa_current: Op
         linux_setup(login, sa_password, port, &mut steps).await
     };
     let login_chk = if steps.iter().all(|s| s.ok) {
-        // setup 场景：修库凭证就是正在配置的 SA（sa_current 优先，缺省回落环境变量）
-        // 服务刚重启时 TCP 可能还在起监听，这里重试几次再定论
+        // setup 步骤里没有可用的 SA 凭证时，用传入的 SA 密码再验一次，端口重启后稍等重试
         let mut chk = crate::mssql::ensure_login(port, login, sa_password, "sa", sa_current).await.0;
         for _ in 0..4 {
-            if chk.ok {
-                break;
-            }
+            if chk.ok { break; }
             tokio::time::sleep(Duration::from_secs(2)).await;
             chk = crate::mssql::ensure_login(port, login, sa_password, "sa", sa_current).await.0;
         }
@@ -71,103 +51,69 @@ pub async fn run_setup(login: &str, sa_password: &str, port: u16, sa_current: Op
     MssqlSetupReport { ok, steps, login: login_chk, port: actual_port }
 }
 
-/// SQL 密码拼进 T-SQL 字符串：单引号双写转义
-fn tsql_quote(pw: &str) -> String {
-    pw.replace('\'', "''")
-}
-
-/// Ha用户拼进标识符位置：右方括号双写转义后套方括号（调用方已校验非空与长度）
-fn tsql_ident(name: &str) -> String {
-    name.replace(']', "]]")
-}
+fn tsql_quote(pw: &str) -> String { pw.replace('\'', "''") }
+fn tsql_ident(name: &str) -> String { name.replace(']', "]]") }
 
 async fn windows_setup(login: &str, pw: &str, requested_port: u16, steps: &mut Vec<SetupStep>) -> u16 {
     let mut port = requested_port;
-    // 端口被占用时自动换一个空闲端口
     if tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_err() {
         let new = crate::mssql::find_free_port(port.saturating_add(1)).await;
         steps.push(step("port", true, format!("端口 {} 被占用，改用 {}", port, new)));
         port = new;
     }
     steps.push(step("dbaccess", true, "内置数据库访问可用（TDS，Windows 本机身份）".into()));
-    // 1. 找 SQL Server 服务名（MSSQL$SQLEXPRESS / MSSQLSERVER）
-    let svc = match run(
-        "powershell",
-        &["-NoProfile", "-Command", "(Get-Service 'MSSQL*').Name"],
-        30,
-    )
-    .await
-    {
-        Ok(o) => o.lines().map(|l| l.trim().to_string()).find(|l| !l.is_empty()).unwrap_or_default(),
+    // 1. 找 SQL Server 服务名
+    let svc = match crate::sys::list_sql_services() {
+        Ok(v) => v.into_iter().next().unwrap_or_default(),
         Err(e) => {
-            steps.push(step("service", false, format!("未发现 SQL Server 服务（{}）", e)));
+            steps.push(step("service", false, format!("枚举 SQL Server 服务失败：{}", e)));
             return port;
         }
     };
     if svc.is_empty() {
-        steps.push(step("service", false, "未发现 SQL Server 服务（Get-Service MSSQL* 为空）".into()));
+        steps.push(step("service", false, "未发现 MSSQL 服务（SCM 枚举为空）".into()));
         return port;
     }
     steps.push(step("service", true, format!("服务名 {}", svc)));
-    // 实例名：MSSQL$SQLEXPRESS → SQLEXPRESS；MSSQLSERVER → 默认实例
     let inst = svc.strip_prefix("MSSQL$").unwrap_or("MSSQLSERVER").to_string();
-    // 2. 实例注册 ID（MSSQL15.SQLEXPRESS 这类），混合验证开关 LoginMode=2 挂它下面
-    let q = run(
-        "reg",
-        &["query", r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL", "/v", &inst],
-        15,
-    )
-    .await;
-    let iid = q
-        .as_ref()
-        .ok()
-        .and_then(|o| {
-            o.lines().find(|l| l.contains("REG_SZ")).and_then(|l| {
-                l.split_whitespace().last().filter(|t| t.starts_with("MSSQL")).map(|s| s.to_string())
-            })
-        })
+    // 2. 实例注册 ID
+    let iid = crate::sys::reg_get_sz(
+        r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL", &inst)
         .unwrap_or_default();
-    if iid.is_empty() {
-        steps.push(step("reg", false, format!("注册表查不到实例 {}（上一句：{}）", inst, q.err().unwrap_or_default())));
+    if iid.is_empty() || !iid.starts_with("MSSQL") {
+        steps.push(step("reg", false, format!("注册表查不到实例 {}", inst)));
         return port;
     }
     let base = format!(r"HKLM\SOFTWARE\Microsoft\Microsoft SQL Server\{}\MSSQLServer", iid);
-    // 3. 混合验证（LoginMode=2，Windows 装完默认是 1 只认 Windows 身份）
-    if let Err(e) = run("reg", &["add", &base, "/v", "LoginMode", "/t", "REG_DWORD", "/d", "2", "/f"], 15).await {
+    // 3. 混合验证
+    if let Err(e) = crate::sys::reg_set_dword(&base, "LoginMode", 2) {
         steps.push(step("loginmode", false, format!("混合验证开关写入失败（{}）", e)));
         return port;
     }
     steps.push(step("loginmode", true, "已切混合验证（LoginMode=2）".into()));
-    // 4. 开 TCP：协议总开关 + IPAll 固定端口（清掉动态端口，避免每次重启换端口）
-    // 注意：网络库配置挂在实例的 MSSQLServer 子键下（...\<实例ID>\MSSQLServer\SuperSocketNetLib），
-    // 少了 MSSQLServer 这一段 reg 写入同样"成功"，但 SQL 读不到——之前 1433 不监听就是这个原因
+    // 4. TCP 总开关 + IPAll 固定端口
     let tcp = format!(r"{}\SuperSocketNetLib\Tcp", base);
     let ipall = format!(r"{}\IPAll", tcp);
-    for (k, v, t, d) in [
-        (tcp.as_str(), "Enabled", "REG_DWORD", "1"),
-        (ipall.as_str(), "TcpPort", "REG_SZ", &port.to_string()),
-        (ipall.as_str(), "TcpDynamicPorts", "REG_SZ", ""),
-    ] {
-        if let Err(e) = run("reg", &["add", k, "/v", v, "/t", t, "/d", d, "/f"], 15).await {
-            steps.push(step("tcp", false, format!("TCP 注册表 {} 写入失败（{}）", v, e)));
-            return port;
-        }
+    if let Err(e) = crate::sys::reg_set_dword(&tcp, "Enabled", 1) {
+        steps.push(step("tcp", false, format!("TCP 注册表 Enabled 写入失败（{}）", e)));
+        return port;
+    }
+    if let Err(e) = crate::sys::reg_set_sz(&ipall, "TcpPort", &port.to_string()) {
+        steps.push(step("tcp", false, format!("TCP 注册表 TcpPort 写入失败（{}）", e)));
+        return port;
+    }
+    if let Err(e) = crate::sys::reg_set_sz(&ipall, "TcpDynamicPorts", "") {
+        steps.push(step("tcp", false, format!("TCP 注册表 TcpDynamicPorts 写入失败（{}）", e)));
+        return port;
     }
     steps.push(step("tcp", true, format!("TCP 已启用，端口固定 {}", port)));
-    // 5. 重启服务（注册表改完必须重启才生效）
-    if let Err(e) = run(
-        "powershell",
-        &["-NoProfile", "-Command", &format!("Restart-Service '{}' -Force", svc)],
-        120,
-    )
-    .await
-    {
-        steps.push(step("restart", false, format!("服务重启失败（{}），请手动重启后重试", e)));
+    // 5. 重启服务
+    if let Err(e) = restart_service(&svc).await {
+        steps.push(step("restart", false, format!("重启服务失败（{}），请手动重启服务后重试", e)));
         return port;
     }
     steps.push(step("restart", true, format!("服务 {} 已重启", svc)));
-    // 6. 账户：sa 则开 SA + 改密码；其它名则新建 SQL 登录并授予 sysadmin（SA 原样不动）
-    // 服务重启后 TCP 监听可能还需几秒，先等端口就绪再执行
+    // 6. Ha 用户
     for _ in 0..30 {
         if tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port)))
             .await.map(|r| r.is_ok()).unwrap_or(false)
@@ -177,51 +123,34 @@ async fn windows_setup(login: &str, pw: &str, requested_port: u16, steps: &mut V
     if login.eq_ignore_ascii_case("sa") {
         let q = format!("ALTER LOGIN sa WITH PASSWORD='{}'; ALTER LOGIN sa ENABLE;", tsql_quote(pw));
         if let Err(e) = crate::mssql::sql_exec_windows_auth(port, &q).await {
-            steps.push(step("sa", false, format!("SA 设置失败（{}，多为密码复杂度不够）", e)));
+            steps.push(step("sa", false, format!("SA 设置失败（{}），请确认混合验证已生效", e)));
             return port;
         }
         steps.push(step("sa", true, "SA 已启用并设置密码".into()));
     } else {
         let q = format!(
             "IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name=N'{0}') CREATE LOGIN [{0}] WITH PASSWORD='{1}', CHECK_POLICY=ON; IF IS_SRVROLEMEMBER('sysadmin', N'{0}') = 0 ALTER SERVER ROLE sysadmin ADD MEMBER [{0}];",
-            tsql_ident(login),
-            tsql_quote(pw),
-        );
+            tsql_ident(login), tsql_quote(pw));
         if let Err(e) = crate::mssql::sql_exec_windows_auth(port, &q).await {
-            steps.push(step("account", false, format!("Ha用户 {} 创建失败（{}，多为密码复杂度不够）", login, e)));
+            steps.push(step("account", false, format!("Ha 用户 {} 创建失败（{}），请确认混合验证已生效", login, e)));
             return port;
         }
-        steps.push(step("account", true, format!("Ha用户 {} 已建好并授予 sysadmin（SA 未动）", login)));
+        steps.push(step("account", true, format!("Ha 用户 {} 已建并授予 sysadmin（SA 未改动）", login)));
     }
-    // 7. 防火墙放行（幂等：先删同名规则再加）
+    // 7. 防火墙规则
     let rule = format!("MSSQLHA-{}", port);
-    let _ = run("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule)], 15).await;
-    if let Err(e) = run(
-        "netsh",
-        &["advfirewall", "firewall", "add", "rule", &format!("name={}", rule),
-            "dir=in", "action=allow", "protocol=TCP", &format!("localport={}", port)],
-        30,
-    )
-    .await
-    {
-        steps.push(step("firewall", false, format!("防火墙放行失败（{}），局域网连不上时手动放行", e)));
+    let _ = crate::sys::firewall_delete(&rule);
+    if let Err(e) = crate::sys::firewall_ensure(&rule, port) {
+        steps.push(step("firewall", false, format!("防火墙规则失败（{}），可稍后手动放行", e)));
         return port;
     }
     steps.push(step("firewall", true, format!("防火墙已放行 TCP {}", port)));
-    // 8. TCP 就绪探测：重启后监听可能要几秒，这里直接试连，失败把错误原样报出来（排查比猜有用）
+    // 8. TCP 探测
     let mut tcp_ok = false;
     let mut tcp_last = String::new();
     for _ in 0..12 {
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::TcpStream::connect(("127.0.0.1", port)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {
-                tcp_ok = true;
-                break;
-            }
+        match tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port))).await {
+            Ok(Ok(_)) => { tcp_ok = true; break; }
             Ok(Err(e)) => tcp_last = e.to_string(),
             Err(_) => tcp_last = "连接超时".into(),
         }
@@ -230,29 +159,12 @@ async fn windows_setup(login: &str, pw: &str, requested_port: u16, steps: &mut V
     if tcp_ok {
         steps.push(step("tcpcheck", true, format!("127.0.0.1:{} 已可连接", port)));
     } else {
-        // 回读注册表与监听端口，把现场信息带回去，省得再来回猜
-        let en = run("reg", &["query", &tcp, "/v", "Enabled"], 15).await.unwrap_or_default();
-        let pt = run("reg", &["query", &ipall, "/v", "TcpPort"], 15).await.unwrap_or_default();
-        let tag = |o: &str| o.lines().last().unwrap_or("").trim().to_string();
-        steps.push(step(
-            "tcpcheck",
-            false,
-            format!(
-                "127.0.0.1:{} 无法连接（{}）；注册表现值 Enabled=[{}] TcpPort=[{}]",
-                port,
-                tcp_last,
-                tag(&en),
-                tag(&pt)
-            ),
-        ));
+        let en = crate::sys::reg_get_dword(&tcp, "Enabled").unwrap_or(0);
+        let pt = crate::sys::reg_get_sz(&ipall, "TcpPort").unwrap_or_default();
+        steps.push(step("tcpcheck", false, format!(
+            "127.0.0.1:{} 无法连接：{}（注册表值 Enabled=[{}] TcpPort=[{}]）", port, tcp_last, en, pt)));
     }
     port
-}
-
-/// shell 单引号包裹（Linux 传密码用）
-#[cfg(not(windows))]
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 async fn linux_setup(login: &str, pw: &str, requested_port: u16, steps: &mut Vec<SetupStep>) -> u16 {
@@ -262,40 +174,47 @@ async fn linux_setup(login: &str, pw: &str, requested_port: u16, steps: &mut Vec
         steps.push(step("port", true, format!("端口 {} 被占用，改用 {}", port, new)));
         port = new;
     }
-    // 指定账户已可用就只做确认，不折腾 mssql-conf
     let (probe, _) = crate::mssql::ensure_login(port, login, pw, "sa", None).await;
     if probe.ok {
-        steps.push(step("account", true, format!("{} 已可用，无需重置", login)));
+        steps.push(step("account", true, format!("{} 已可用，无需配置", login)));
         return port;
     }
-    // mssql-conf 只能设 SA：非 sa 账户不存在就直说，不乱动 SA
     if !login.eq_ignore_ascii_case("sa") {
-        steps.push(step("account", false, format!("{} 登录失败且 Linux 下无法自动建账户，请手动建好后重试", login)));
+        steps.push(step("account", false, format!("{} 登录失败，且 Linux 侧无法自动替非 sa 账号设密，请手动配置后重试", login)));
         return port;
     }
-    // mssql-conf 设 SA 密码（两次确认从 stdin 管道喂）
-    #[cfg(not(windows))]
-    {
-        let cmd = format!(
-            "printf '%s\\n%s\\n' {} {} | /opt/mssql/bin/mssql-conf set-sa-password",
-            sh_quote(pw),
-            sh_quote(pw)
-        );
-        if let Err(e) = run("sh", &["-c", &cmd], 60).await {
-            steps.push(step("sa", false, format!("mssql-conf 设 SA 密码失败（{}）", e)));
+    let mut cmd = tokio::process::Command::new("/opt/mssql/bin/mssql-conf");
+    cmd.args(["set-sa-password"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn();
+    let Ok(mut child) = child else {
+        steps.push(step("sa", false, "mssql-conf 启动失败（/opt/mssql/bin/mssql-conf 不存在或无权限）".into()));
+        return port;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(format!("{}\n{}\n", pw, pw).as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+        Ok(Ok(st)) if st.success() => steps.push(step("sa", true, "SA 密码已写入".into())),
+        Ok(Ok(st)) => {
+            steps.push(step("sa", false, format!("mssql-conf 返回失败：{}", st)));
             return port;
         }
-        steps.push(step("sa", true, "SA 密码已写入".into()));
-        if let Err(e) = run("systemctl", &["restart", "mssql-server"], 120).await {
-            steps.push(step("restart", false, format!("mssql-server 重启失败（{}，无 systemd 时请手动重启）", e)));
+        Ok(Err(e)) => {
+            steps.push(step("sa", false, format!("mssql-conf 执行失败：{}", e)));
             return port;
         }
-        steps.push(step("restart", true, "mssql-server 已重启（TCP 1433 默认即开）".into()));
+        Err(_) => {
+            let _ = child.kill().await;
+            steps.push(step("sa", false, "mssql-conf 执行超时".into()));
+            return port;
+        }
     }
-    #[cfg(windows)]
-    {
-        let _ = pw;
-        steps.push(step("sa", false, "Linux 路径不可用".into()));
+    if let Err(e) = restart_service("mssql-server").await {
+        steps.push(step("restart", false, format!("mssql-server 重启失败（{}），可 systemd 不可用时手动重启", e)));
+        return port;
     }
+    steps.push(step("restart", true, "mssql-server 已重启（TCP 1433 默认监听）".into()));
     port
 }

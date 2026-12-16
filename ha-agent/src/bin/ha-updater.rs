@@ -110,32 +110,34 @@ fn chrono_now() -> String {
     }
 }
 
-/// pid 是否还活着（Windows 用 tasklist 查）
+/// pid 是否还活着（Win32 OpenProcess / Linux kill -0）
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("cmd.exe")
-            .args(["/c", &format!("tasklist /FI \"PID eq {}\" /FO CSV /NH", pid)])
-            .output();
-        match out {
-            Ok(o) => {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.contains(&format!("\"{}\"", pid))
-            }
-            Err(_) => true, // 查不到就当还活着，宁可多等
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() { return false; }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            ok && code == STILL_ACTIVE
         }
     }
     #[cfg(not(windows))]
     {
-        // kill -0 探活
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(true)
+        unsafe { libc::kill(pid as i32, 0) == 0 }
     }
 }
 

@@ -1,4 +1,5 @@
 mod security;
+mod sys;
 
 use serde_json::Value;
 use std::sync::Mutex;
@@ -229,46 +230,16 @@ async fn update_console(url: String, sha256: String, name: String) -> Result<Str
             return Err("控制台更新包 SHA256 校验失败".into());
         }
     }
-    let target_str = target.to_string_lossy().to_string();
     // 安装器脱离本进程拉起后直接退出，由安装器接管后续；本函数成功时不再返回。
-    std::process::Command::new("cmd.exe")
-        .args(["/c", "start", "", &target_str])
+    sys::detached_command(&target)
         .spawn()
         .map_err(|e| format!("启动更新包失败：{e}"))?;
     std::process::exit(0);
 }
 
-/// 本机各网卡 IPv4（回环/链路本地除外）；Win 走 powershell 取数，Linux/mac 走 hostname/ip，兜底 UDP 技巧
+/// 本机各网卡 IPv4（回环/链路本地除外）；Win32 GetAdaptersAddresses / Linux getifaddrs
 fn local_ipv4s() -> Vec<String> {
-    let mut ips: Vec<String> = Vec::new();
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -ExpandProperty IPAddress"])
-            .output()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let t = line.trim();
-                if !t.is_empty() && t.contains('.') && t.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    ips.push(t.to_string());
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(out) = std::process::Command::new("sh")
-            .args(["-c", "hostname -I 2>/dev/null; ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1"])
-            .output()
-        {
-            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-                let t = tok.trim();
-                if !t.is_empty() && !t.starts_with("127.") && !t.starts_with("169.254.") && t.contains('.') {
-                    ips.push(t.to_string());
-                }
-            }
-        }
-    }
+    let mut ips: Vec<String> = sys::local_ipv4s_with_prefix().into_iter().map(|(ip, _)| ip.to_string()).collect();
     if ips.is_empty() {
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect("8.8.8.8:80").is_ok() {
@@ -286,27 +257,10 @@ fn local_ipv4s() -> Vec<String> {
     ips
 }
 
-/// 本机各子网（IP + 前缀长），供 UDP 定向广播用；Win 取 PrefixLength，非 Win 沿用已有枚举并按 /24 计
+/// 本机各子网（IP + 前缀长），供 UDP 定向广播用
 fn local_subnets(known_ips: &[String]) -> Vec<(std::net::Ipv4Addr, u8)> {
     use std::net::Ipv4Addr;
-    let mut out: Vec<(Ipv4Addr, u8)> = Vec::new();
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(o) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress,PrefixLength | ForEach-Object { '{0} {1}' -f $_.IPAddress,$_.PrefixLength }"])
-            .output()
-        {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                let mut it = line.split_whitespace();
-                let (ip, plen) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-                if let (Ok(a), Ok(p)) = (ip.parse::<Ipv4Addr>(), plen.parse::<u8>()) {
-                    if !a.is_loopback() && !ip.starts_with("169.254.") && (1..=32).contains(&p) {
-                        out.push((a, p));
-                    }
-                }
-            }
-        }
-    }
+    let mut out: Vec<(Ipv4Addr, u8)> = sys::local_ipv4s_with_prefix();
     if out.is_empty() {
         for s in known_ips {
             if let Ok(a) = s.parse::<Ipv4Addr>() {

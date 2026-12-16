@@ -2193,6 +2193,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
+ "libc",
  "mdns-sd",
  "reqwest 0.12.28",
  "rustls",
@@ -2202,6 +2203,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "windows",
 ]
 
 [[package]]

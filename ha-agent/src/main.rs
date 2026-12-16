@@ -12,6 +12,7 @@ mod rpc;
 mod security;
 mod setup;
 mod sync;
+mod sys;
 mod update;
 mod util;
 
@@ -212,83 +213,44 @@ fn service_install(port: u16) -> Result<(), String> {
     #[cfg(windows)]
     {
         const NAME: &str = "MssqlHAAgent";
-        let bin = format!("\"{}\" serve --port {}", exe_str, port);
-        let _ = std::process::Command::new("sc.exe").args(["stop", NAME]).output();
-        let _ = std::process::Command::new("sc.exe").args(["delete", NAME]).output();
-        let out = std::process::Command::new("sc.exe")
-            .args(["create", NAME, "binPath=", &bin, "start=", "auto", "DisplayName=", "MssqlHA Agent"])
-            .output()
-            .map_err(|e| format!("调用 sc.exe 失败：{}", e))?;
-        if !out.status.success() {
-            return Err(format!("创建 Windows 服务失败（请以管理员身份运行）：{}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        let out = std::process::Command::new("sc.exe").args(["start", NAME]).output()
-            .map_err(|e| format!("启动服务失败：{}", e))?;
-        if !out.status.success() {
-            return Err(format!("启动 Windows 服务失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        crate::sys::service_install(NAME, "MssqlHA Agent", &exe_str, port)?;
         println!("已安装并启动 Windows 服务 {}（{} serve --port {}）", NAME, exe_str, port);
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        const UNIT: &str = "/etc/systemd/system/mssqlha-agent.service";
-        let unit = format!(
-            "[Unit]\nDescription=MssqlHA Agent\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --port {}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
-            exe_str, port
-        );
-        std::fs::write(UNIT, unit)
-            .map_err(|e| format!("写入 systemd 单元失败（请以 root 身份运行）：{}", e))?;
-        let st = std::process::Command::new("systemctl").args(["daemon-reload"]).status()
-            .map_err(|e| format!("调用 systemctl 失败：{}", e))?;
-        if !st.success() { return Err("systemctl daemon-reload 失败".into()); }
-        let st = std::process::Command::new("systemctl").args(["enable", "--now", "mssqlha-agent.service"]).status()
-            .map_err(|e| format!("调用 systemctl 失败：{}", e))?;
-        if !st.success() { return Err("启用 systemd 服务 mssqlha-agent.service 失败".into()); }
-        println!("已安装并启动 systemd 服务 mssqlha-agent.service（{} serve --port {}）", exe_str, port);
+        crate::sys::service_install("mssqlha-agent", "MssqlHA Agent", &exe_str, port)?;
+        println!("已安装并启用 systemd 服务 mssqlha-agent.service（{} serve --port {}）", exe_str, port);
         Ok(())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (exe, port);
-        Err("当前平台不支持服务安装（仅支持 Windows / Linux systemd）".into())
+        let _ = exe_str;
+        Err("当前平台不支持服务安装，仅支持 Windows / Linux systemd".into())
     }
 }
 
-/// 卸载本机系统服务（Windows SCM / Linux systemd），需管理员/root 身份。
+/// 卸载本机系统服务（Windows SCM / Linux systemd），需要管理员/root 权限。
 fn service_uninstall() -> Result<(), String> {
     #[cfg(windows)]
     {
         const NAME: &str = "MssqlHAAgent";
-        let _ = std::process::Command::new("sc.exe").args(["stop", NAME]).output();
-        let out = std::process::Command::new("sc.exe").args(["delete", NAME]).output()
-            .map_err(|e| format!("调用 sc.exe 失败：{}", e))?;
-        if !out.status.success() {
-            return Err(format!("卸载 Windows 服务失败（请以管理员身份运行）：{}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        crate::sys::service_uninstall(NAME)?;
         println!("已卸载 Windows 服务 {}", NAME);
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        const UNIT: &str = "/etc/systemd/system/mssqlha-agent.service";
-        let _ = std::process::Command::new("systemctl").args(["disable", "--now", "mssqlha-agent.service"]).status();
-        match std::fs::remove_file(UNIT) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("删除 systemd 单元失败（请以 root 身份运行）：{}", e)),
-        }
-        let _ = std::process::Command::new("systemctl").args(["daemon-reload"]).status();
+        crate::sys::service_uninstall("mssqlha-agent")?;
         println!("已卸载 systemd 服务 mssqlha-agent.service");
         Ok(())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        Err("当前平台不支持服务卸载（仅支持 Windows / Linux systemd）".into())
+        Err("当前平台不支持服务卸载，仅支持 Windows / Linux systemd".into())
     }
 }
 
-/// 单设备单 agent 统一数据目录；首次升级从旧 agents/18630 或旧根目录迁移配置
 fn data_dir(_port: u16) -> std::path::PathBuf {
     if let Ok(v) = std::env::var("MSSQLHA_DATA_DIR") {
         let v = v.trim().to_string();
