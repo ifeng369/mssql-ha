@@ -38,6 +38,26 @@ jobs:
           cargo build --release --bin ha-agent --bin ha-updater --manifest-path ha-agent/Cargo.toml
           dir ha-agent/target/release/*.exe
 
+      - name: Build Windows Agent installer
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "$env:ProgramFiles\NSIS\makensis.exe",
+            "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $nsis = $candidates | Select-Object -First 1
+          if (-not $nsis) {
+            choco install nsis -y --no-progress
+            $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $nsis)) { throw "NSIS makensis.exe not found" }
+          $out = Join-Path $PWD "MssqlHA_Agent_${ver}_x64-setup.exe"
+          $src = Join-Path $PWD "ha-agent\target\release"
+          & $nsis "/DVERSION=$ver" "/DSOURCE_DIR=$src" "/DOUTFILE=$out" ".github\installer\ha-agent.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS build failed: $LASTEXITCODE" }
+          Get-Item $out | Select-Object Name,Length
+
       # 2) console 前端 + NSIS 安装包
       - name: Build console web
         working-directory: ha-console/web
@@ -82,6 +102,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
+            MssqlHA_Agent_*_x64-setup.exe
             ha-agent-windows-x64.exe
             ha-updater.exe
             ha-console/src-tauri/target/release/bundle/nsis/*-setup.exe
@@ -107,18 +128,22 @@ jobs:
       - name: Build agent + updater (Linux)
         run: cargo build --release --bin ha-agent --bin ha-updater --manifest-path ha-agent/Cargo.toml
 
-      - name: Prepare Linux binaries
+      - name: Package Linux release
         run: |
-          cp ha-agent/target/release/ha-agent ha-agent-linux-x64
-          cp ha-agent/target/release/ha-updater ha-updater-linux-x64
-          chmod +x ha-agent-linux-x64 ha-updater-linux-x64
+          ver="${{ github.ref_name }}"
+          ver="${ver#v}"
+          pkg="MssqlHA_Agent_${ver}_linux_x64"
+          mkdir -p "${pkg}"
+          cp ha-agent/target/release/ha-agent "${pkg}/ha-agent"
+          cp ha-agent/target/release/ha-updater "${pkg}/ha-updater"
+          chmod +x "${pkg}/ha-agent" "${pkg}/ha-updater"
+          tar -czf "${pkg}.tar.gz" "${pkg}"
+          ls -l "${pkg}.tar.gz"
 
       - uses: actions/upload-artifact@v4
         with:
           name: agent-linux
-          path: |
-            ha-agent-linux-x64
-            ha-updater-linux-x64
+          path: MssqlHA_Agent_*_linux_x64.tar.gz
 
   publish-linux:
     needs: [release, agent-linux]
@@ -131,5 +156,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            ha-agent-linux-x64
-            ha-updater-linux-x64
+            MssqlHA_Agent_*_linux_x64.tar.gz

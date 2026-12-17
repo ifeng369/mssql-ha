@@ -91,7 +91,7 @@ MssqlHA 是一套面向 SQL Server 的自建高可用方案，由两部分组成
 
 ### Linux 运行依赖
 
-发布版 `ha-agent-linux-x64` 动态链接系统 OpenSSL，常见 Debian/Ubuntu 最小依赖：
+发布版压缩包内的 `ha-agent` 动态链接系统 OpenSSL，常见 Debian/Ubuntu 最小依赖：
 
 ```bash
 sudo apt-get update
@@ -108,14 +108,15 @@ RHEL 系可使用系统自带的 `openssl-libs`/`ca-certificates`。
 
 | 文件 | 用途 |
 |---|---|
-| `ha-agent-windows-x64.exe` | Windows 原生 Agent |
+| `MssqlHA_Agent_<version>_x64-setup.exe` | Windows Agent 安装包，自动安装并启动 `MssqlHAAgent` 服务 |
+| `ha-agent-windows-x64.exe` | Windows 原生 Agent（手动部署/在线更新使用） |
 | `ha-updater.exe` | Windows 更新器，放在 Agent 同目录 |
 | `MssqlHA_Console_<version>_x64-setup.exe` | Windows 控制端安装包 |
-| `ha-agent-linux-x64` | Linux 原生/容器 Agent 二进制 |
-| `ha-updater-linux-x64` | Linux 更新器，放在 Agent 同目录 |
+| `MssqlHA_Agent_<version>_linux_x64.tar.gz` | Linux Agent 压缩包，内含 `ha-agent` 与 `ha-updater` |
 | `latest.json` | 控制端/Agent 在线更新清单 |
-| `ha-agent-windows-x64.exe` 等源码构建产物/容器镜像 | 由 `Dockerfile` 自行构建 |
+| 源码构建产物/容器镜像 | 由 `Dockerfile` 自行构建 |
 
+> Windows 的 `ha-agent-windows-x64.exe` 与 `ha-updater.exe` 仍保留发布，用于 `latest.json` 在线更新和手动部署；全新安装建议直接使用 `MssqlHA_Agent_<version>_x64-setup.exe`。
 > 原生 Agent 的内置更新要求 `ha-updater`（Windows 为 `ha-updater.exe`，Linux 为 `ha-updater`）与 Agent 可执行文件位于同一目录。容器部署建议直接重建镜像升级，不使用在线替换。
 
 ---
@@ -124,7 +125,18 @@ RHEL 系可使用系统自带的 `openssl-libs`/`ca-certificates`。
 
 以下命令在**管理员 PowerShell**中执行。示例将二进制重命名为 `ha-agent.exe`。
 
-### 1. 前台方式（便于调试、使用当前终端环境变量）
+### 1. 使用安装包（推荐）
+
+下载 `MssqlHA_Agent_<version>_x64-setup.exe`，右键选择“以管理员身份运行”（会触发 UAC）。安装程序会：
+
+- 将 `ha-agent.exe`、`ha-updater.exe` 安装到 `C:\Program Files\MssqlHA Agent`；
+- 自动执行 `ha-agent.exe install --port 18630`，创建并启动开机自启服务 `MssqlHAAgent`；
+- 覆盖安装前停止旧服务，卸载时停止并删除服务；
+- 保留 `%LOCALAPPDATA%\MssqlHA\agent` 数据目录，卸载不会删除集群数据、证书和备份。
+
+安装后可执行 `Get-Service MssqlHAAgent` 确认服务处于 `Running`。如果 SQL Server 运行在容器中，仍需按下文将 `MSSQL_INSTALL_MODE`、`MSSQL_CONTAINER_RUNTIME` 等配置为系统环境变量后重启服务。
+
+### 2. 前台方式（便于调试、使用当前终端环境变量）
 
 ```powershell
 $env:MSSQLHA_DATA_DIR = "$env:LOCALAPPDATA\MssqlHA\agent"
@@ -143,7 +155,7 @@ $env:MSSQL_CONTAINER_RUNTIME = "podman"     # 或 docker
 - 正常停止（`Ctrl+C` / SIGTERM / 服务停止）会主动清理本机 VIP。
 - 日志输出到控制台，同时运行日志会写入数据目录。
 
-### 2. 安装为 Windows 服务（推荐长期运行）
+### 3. 手动安装为 Windows 服务（推荐长期运行）
 
 ```powershell
 # 安装、启动并设置开机自启
@@ -167,7 +179,7 @@ Stop-Service MssqlHAAgent
 - 服务停止会调用清理逻辑释放本机绑定的 VIP。
 - 安装/卸载、配置 SQL Server、绑定 VIP 均需要管理员权限。
 
-### 3. 防火墙放行
+### 4. 防火墙放行
 
 ```powershell
 New-NetFirewallRule -DisplayName "MssqlHA-Agent-18630" -Direction Inbound -Protocol TCP -LocalPort 18630 -Action Allow
@@ -176,7 +188,7 @@ New-NetFirewallRule -DisplayName "MssqlHA-Agent-18631" -Direction Inbound -Proto
 
 SQL Server 的端口由初始化/部署流程放行；如 SQL 在容器中，请同时确保容器端口发布到宿主机 `127.0.0.1:<端口>` 且防火墙允许对应端口。
 
-### 4. Windows 原生 Agent 管理容器化 SQL Server
+### 5. Windows 原生 Agent 管理容器化 SQL Server
 
 Windows 原生 Agent 可以管理 Docker Desktop / Podman 中的 SQL Server 容器，但 Agent 本身仍以原生 Windows 程序运行：
 
@@ -201,8 +213,9 @@ $env:MSSQL_CONTAINER_RUNTIME = "podman"  # Docker Desktop 用 docker
 ### 1. 安装二进制
 
 ```bash
-sudo install -m 0755 ha-agent-linux-x64 /usr/local/bin/ha-agent
-sudo install -m 0755 ha-updater-linux-x64 /usr/local/bin/ha-updater
+tar -xzf MssqlHA_Agent_<version>_linux_x64.tar.gz
+sudo install -m 0755 MssqlHA_Agent_<version>_linux_x64/ha-agent /usr/local/bin/ha-agent
+sudo install -m 0755 MssqlHA_Agent_<version>_linux_x64/ha-updater /usr/local/bin/ha-updater
 ```
 
 ### 2. 前台启动
@@ -550,7 +563,8 @@ podman compose up -d --build
 - `ha-agent/Cargo.toml`
 - `ha-console/src-tauri/Cargo.toml`、`tauri.conf.json`
 - `ha-console/web/package.json`、`package-lock.json`
-- 构建产出的安装包文件名 `MssqlHA_Console_<version>_x64-setup.exe`
+- 构建产出的安装包文件名 `MssqlHA_Console_<version>_x64-setup.exe`、`MssqlHA_Agent_<version>_x64-setup.exe`
+- 构建产出的 Linux 压缩包文件名 `MssqlHA_Agent_<version>_linux_x64.tar.gz`
 
 不要把安装包版本号手工改成与 tag 不一致。
 
@@ -624,7 +638,7 @@ cargo build --release --manifest-path ha-console/src-tauri/Cargo.toml
 npm --prefix ha-console/web run dev
 ```
 
-Windows NSIS 安装包和 Linux Agent 发布产物由 tag 触发的 `.github/workflows/release.yml` 构建；发布前可先本地同步版本：
+Windows Agent/控制端 NSIS 安装包和 Linux Agent 压缩包由 tag 触发的 `.github/workflows/release.yml` 构建；发布前可先本地同步版本：
 
 ```bash
 node .github/scripts/sync-version.mjs vX.Y.Z
