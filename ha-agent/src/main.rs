@@ -147,7 +147,56 @@ fn run_serve_entry(port: u16, data_dir: std::path::PathBuf) -> anyhow::Result<()
         std::process::exit(1);
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(serve_inner(port, data_dir, None))
+    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    let stop_sig = stop.clone();
+    rt.spawn(async move {
+        wait_shutdown_signal().await;
+        tracing::info!("收到退出信号，准备停止");
+        stop_sig.notify_one();
+    });
+    rt.block_on(serve_inner(port, data_dir, Some(stop)))
+}
+
+/// 容器运行时（SIGTERM）与交互运行（Ctrl+C）优雅退出信号。
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut int = signal(SignalKind::interrupt()).ok();
+        if let Some(t) = term.as_mut() {
+            if let Some(i) = int.as_mut() {
+                tokio::select! { _ = t.recv() => {}, _ = i.recv() => {} }
+            } else {
+                t.recv().await;
+            }
+        } else if let Some(i) = int.as_mut() {
+            i.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// 退出前摘掉本进程绑定的 VIP，避免容器停止后宿主机网卡残留。
+async fn cleanup_vips(st: &std::sync::Arc<rpc::AppState>) {
+    let (vip, vip_ro) = {
+        let c = st.cluster.read().await;
+        (c.vip_rw.clone(), c.vip_ro.clone())
+    };
+    let mut seen = std::collections::HashSet::new();
+    for v in [vip, vip_ro] {
+        let v = v.trim().to_string();
+        if v.is_empty() || !seen.insert(v.clone()) { continue; }
+        match crate::net::unbind_vip(&v) {
+            Ok(msg) => tracing::info!("退出清理 VIP {}: {}", v, msg),
+            Err(e) => tracing::warn!("退出清理 VIP {} 失败: {}", v, e),
+        }
+    }
 }
 
 /// 联合服务主体；stop 为 Windows 服务控制处理器用于请求退出的通知。
@@ -234,6 +283,7 @@ pub(crate) async fn serve_inner(
     } else {
         for h in join_handles { let _ = h.await; }
     }
+    cleanup_vips(&st).await;
     Ok(())
 }
 

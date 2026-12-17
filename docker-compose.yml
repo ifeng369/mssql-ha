@@ -1,0 +1,29 @@
+# Linux 方案 A：rootful Docker/Podman + host 网络 + NET_ADMIN。
+# - SQL 容器需使用 host 网络，或 -p 127.0.0.1:1433:1433 等把端口发布到宿主机回环。
+# - Podman：socket 挂载改为 /run/podman/podman.sock，并设置 MSSQL_CONTAINER_RUNTIME=podman。
+# - HA_SELF_IP 留空时自动取默认路由网卡 IPv4；多网卡或 VIP 走指定网卡时显式设置。
+services:
+  ha-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mssqlha-agent:latest
+    container_name: mssqlha-agent
+    restart: unless-stopped
+    stop_grace_period: 20s
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - mssqlha-agent-data:/data
+    environment:
+      MSSQLHA_DATA_DIR: /data
+      MSSQL_INSTALL_MODE: ${MSSQL_INSTALL_MODE:-docker}
+      MSSQL_CONTAINER_RUNTIME: ${MSSQL_CONTAINER_RUNTIME:-docker}
+      CONTAINER_HOST: unix:///var/run/docker.sock
+      HA_SELF_IP: ${HA_SELF_IP:-}
+    command: ["serve", "--port", "18630", "--data-dir", "/data"]
+
+volumes:
+  mssqlha-agent-data:

@@ -628,6 +628,7 @@ mod imp {
     }
     #[allow(dead_code)]
     pub fn local_ipv4s() -> Vec<String> { local_ipv4s_with_prefix().into_iter().map(|(ip, _)| ip.to_string()).collect() }
+    pub fn primary_ipv4() -> Option<String> { linux_net::primary_ipv4() }
     pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {
         match linux_net::bind_vip(vip, mask) {
             Ok(v) => Ok(v),
@@ -712,7 +713,10 @@ mod imp {
     mod linux_net {
         use std::net::Ipv4Addr;
 
-        #[allow(dead_code)]
+        fn is_usable_ipv4(ip: Ipv4Addr) -> bool {
+            !ip.is_loopback() && !(ip.octets()[0] == 169 && ip.octets()[1] == 254)
+        }
+
         pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
             unsafe {
                 let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -728,7 +732,7 @@ mod imp {
                             let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
                             u32::from_be(m.sin_addr.s_addr).count_ones() as u8
                         } else { 24 };
-                        if !ip.is_loopback() && !(ip.octets()[0] == 169 && ip.octets()[1] == 254) {
+                        if is_usable_ipv4(ip) {
                             out.push((ip, mask));
                         }
                     }
@@ -738,6 +742,104 @@ mod imp {
                 out.sort();
                 out.dedup();
                 out
+            }
+        }
+
+        fn default_route_iface() -> Option<String> {
+            let text = std::fs::read_to_string("/proc/net/route").ok()?;
+            let mut best: Option<(u32, String)> = None;
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 8 { continue; }
+                if cols[1] != "00000000" || cols[7] != "00000000" { continue; }
+                let up = u32::from_str_radix(cols[3], 16).map(|f| f & 1 != 0).unwrap_or(false);
+                if !up { continue; }
+                let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+                if best.as_ref().map(|(m, _)| metric < *m).unwrap_or(true) {
+                    best = Some((metric, cols[0].to_string()));
+                }
+            }
+            best.map(|(_, name)| name)
+        }
+
+        fn ipv4_on_iface(name: &str) -> Option<Ipv4Addr> {
+            unsafe {
+                let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+                if libc::getifaddrs(&mut ifap) != 0 { return None; }
+                let mut cur = ifap;
+                let mut found = None;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if found.is_none() && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null()
+                        && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16
+                        && std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy() == name
+                    {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if is_usable_ipv4(ip) { found = Some(ip); }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+                found
+            }
+        }
+
+        pub fn primary_ipv4() -> Option<String> {
+            if let Some(iface) = default_route_iface() {
+                if let Some(ip) = ipv4_on_iface(&iface) { return Some(ip.to_string()); }
+            }
+            local_ipv4s_with_prefix().into_iter().next().map(|(ip, _)| ip.to_string())
+        }
+
+        fn iface_index_by_name(name: &str) -> Option<u32> {
+            unsafe {
+                let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+                if libc::getifaddrs(&mut ifap) != 0 { return None; }
+                let mut cur = ifap;
+                let mut found = None;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if found.is_none() && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null()
+                        && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16
+                        && std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy() == name
+                    {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if is_usable_ipv4(ip) {
+                            let idx = libc::if_nametoindex(ifa.ifa_name);
+                            if idx != 0 { found = Some(idx); }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+                found
+            }
+        }
+
+        fn fallback_iface_index() -> Option<u32> {
+            unsafe {
+                let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+                if libc::getifaddrs(&mut ifap) != 0 { return None; }
+                let mut cur = ifap;
+                let mut found = None;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if found.is_none() && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null()
+                        && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16
+                    {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if is_usable_ipv4(ip) {
+                            let idx = libc::if_nametoindex(ifa.ifa_name);
+                            if idx != 0 { found = Some(idx); }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+                found
             }
         }
 
@@ -838,33 +940,21 @@ mod imp {
             let ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
             if ip.is_loopback() || ip.is_broadcast() { return Err("VIP 不能是回环或广播地址".into()); }
             let prefix = mask.parse::<Ipv4Addr>().map(|m| u32::from(m).leading_ones() as u8).unwrap_or(24);
+            if let Some((idx, _)) = find_ifaddr(ip) {
+                return Ok(format!("VIP {} already exists on iface {}", ip, idx));
+            }
             let primary = crate::rpc::local_ip().parse::<Ipv4Addr>().ok()
                 .and_then(find_ifaddr)
-                .or_else(|| find_ifaddr(Ipv4Addr::new(127, 0, 0, 1)))
-                .or_else(|| {
-                    // 兜底：取任意非回环地址所在接口
-                    unsafe {
-                        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-                        if libc::getifaddrs(&mut ifap) != 0 { return None; }
-                        let mut cur = ifap;
-                        let mut found = None;
-                        while !cur.is_null() {
-                            let ifa = &*cur;
-                            if found.is_none() && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null()
-                                && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16 {
-                                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                                let idx = libc::if_nametoindex(ifa.ifa_name);
-                                if idx != 0 && !ip.is_loopback() { found = Some((idx, 24)); }
-                            }
-                            cur = ifa.ifa_next;
-                        }
-                        libc::freeifaddrs(ifap);
-                        found
-                    }
-                });
-            let Some((idx, _)) = primary else { return Err("无法识别主网卡".into()); };
-            netlink_addr(ip, prefix, idx, true)?;
+                .map(|(idx, _)| idx)
+                .or_else(|| default_route_iface().and_then(|n| iface_index_by_name(&n)))
+                .or_else(fallback_iface_index);
+            let Some(idx) = primary else { return Err("no non-loopback interface found".into()); };
+            if let Err(e) = netlink_addr(ip, prefix, idx, true) {
+                if find_ifaddr(ip).is_some() {
+                    return Ok(format!("VIP {} already exists", ip));
+                }
+                return Err(e);
+            }
             Ok(format!("已绑定 VIP {} 到接口 {}", ip, idx))
         }
         pub fn unbind_vip(vip: &str) -> Result<String, String> {

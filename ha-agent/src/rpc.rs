@@ -836,6 +836,10 @@ pub fn local_ip() -> String {
         if !v.is_empty() { return v; }
     }
     CACHE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Some(ip) = crate::sys::primary_ipv4() {
+            return ip;
+        }
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect("8.8.8.8:80").is_ok() {
                 if let Ok(addr) = sock.local_addr() {
@@ -1223,7 +1227,13 @@ pub async fn restore_vip_on_boot(st: Arc<AppState>) {
             c.vip_mask.clone(),
         )
     };
-    if phase != Phase::Operational { return; }
+    if phase != Phase::Operational {
+        // 非运行态也可能残留上次崩溃/强杀留下的 VIP
+        let me = local_ip();
+        unbind_vip_on(&st, &me, &vip).await;
+        unbind_vip_on(&st, &me, &vip_ro).await;
+        return;
+    }
     if let Some(ip) = leader_ip.as_deref() { bind_vip_on(&st, ip, &vip, &mask).await; }
     if let Some(ip) = ro_ip.as_deref() { bind_vip_on(&st, ip, &vip_ro, &mask).await; }
     // 本机不是承载节点时摘掉残留 VIP（IP 地址会随网卡跨进程重启保留）

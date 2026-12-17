@@ -1,0 +1,9 @@
+.git
+.github
+**/target
+ha-console
+ha-agent/*.log
+ha-agent/*.txt
+ha-agent/.sa-password.local
+*.exe
+*.pdb
