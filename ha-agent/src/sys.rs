@@ -317,10 +317,10 @@ mod imp {
         }
     }
 
-    pub fn service_install(name: &str, display: &str, exe: &str, port: u16) -> Result<(), String> {
+    pub fn service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
         let wname = wide(name);
         let wdisplay = wide(display);
-        let bin = format!("\"{}\" serve --port {}", exe, port);
+        let bin = format!("\"{}\" serve --port {} --data-dir \"{}\"", exe, port, data_dir);
         let wbin = wide(&bin);
         unsafe {
             let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), windows::Win32::System::Services::SC_MANAGER_ALL_ACCESS)
@@ -446,11 +446,11 @@ mod imp {
     pub fn list_sql_services() -> Result<Vec<String>, String> { Ok(vec!["mssql-server".into()]) }
     pub fn restart_service(name: &str) -> Result<(), String> { systemd_restart(name) }
     pub fn stop_service(name: &str) -> Result<(), String> { systemd_stop(name) }
-    pub fn service_install(name: &str, display: &str, exe: &str, port: u16) -> Result<(), String> {
+    pub fn service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
         let unit_path = format!("/etc/systemd/system/{}.service", name);
         let unit = format!(
-            "[Unit]\nDescription={}\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --port {}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
-            display, exe, port);
+            "[Unit]\nDescription={}\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --port {} --data-dir \"{}\"\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
+            display, exe, port, data_dir);
         std::fs::write(&unit_path, unit).map_err(|e| format!("写 systemd 单元失败（需 root 权限）：{}", e))?;
         systemd_reload()?;
         systemd_enable_now(name)?;
@@ -766,7 +766,7 @@ mod imp {
     pub fn list_sql_services() -> Result<Vec<String>, String> { Err("当前平台不支持服务枚举".into()) }
     pub fn restart_service(_name: &str) -> Result<(), String> { Err("当前平台不支持服务重启".into()) }
     pub fn stop_service(_name: &str) -> Result<(), String> { Err("当前平台不支持服务停止".into()) }
-    pub fn service_install(_name: &str, _display: &str, _exe: &str, _port: u16) -> Result<(), String> { Err("当前平台不支持服务安装".into()) }
+    pub fn service_install(_name: &str, _display: &str, _exe: &str, _port: u16, _data_dir: &str) -> Result<(), String> { Err("当前平台不支持服务安装".into()) }
     pub fn service_uninstall(_name: &str) -> Result<(), String> { Err("当前平台不支持服务卸载".into()) }
     pub fn firewall_ensure(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
     pub fn firewall_delete(_name: &str) -> Result<(), String> { Ok(()) }

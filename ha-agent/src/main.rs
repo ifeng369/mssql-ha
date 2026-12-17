@@ -15,12 +15,14 @@ mod sync;
 mod sys;
 mod update;
 mod util;
+#[cfg(windows)]
+mod winservice;
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 
 /// 单设备单 Agent 互斥锁：同一台机器只允许一个 agent 运行
-fn acquire_single_instance_lock() -> Result<(), String> {
+pub(crate) fn acquire_single_instance_lock() -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
@@ -76,6 +78,9 @@ enum Cmd {
     Serve {
         #[arg(long, default_value_t = 18630)]
         port: u16,
+        /// 数据目录覆盖（Windows 服务安装时显式传入安装用户的数据目录）
+        #[arg(long)]
+        data_dir: Option<String>,
     },
     /// 本机状态速查
     Status,
@@ -88,110 +93,40 @@ enum Cmd {
     Uninstall,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // rustls 同时启用了 aws-lc-rs 与 ring，需显式安装进程级默认 provider，否则 builder()/握手时 panic
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt().with_env_filter("info").try_init().ok();
     let cli = Cli::parse();
     let (port, dir) = match &cli.cmd {
         Cmd::Status => (18630u16, data_dir(18630)),
-        Cmd::Serve { port } => (*port, data_dir(*port)),
+        Cmd::Serve { port, data_dir: dd } => (
+            *port,
+            dd.as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| data_dir(*port)),
+        ),
         Cmd::Install { port } => (*port, data_dir(*port)),
         Cmd::Uninstall => (18630u16, data_dir(18630)),
     };
     let data_dir = dir;
     std::fs::create_dir_all(&data_dir).ok();
-    if matches!(cli.cmd, Cmd::Serve { .. }) {
-        if let Err(e) = acquire_single_instance_lock() {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    }
 
     match cli.cmd {
         Cmd::Status => {
-            let st = rpc::AppState::new(data_dir, 18630);
-            let c = st.cluster.read().await;
-            println!("{}", serde_json::to_string_pretty(&*c).unwrap());
-        }
-        Cmd::Serve { port } => {
-            let st = rpc::AppState::new(data_dir.clone(), port);
-            // 进程重启后恢复 VIP（仅运行态），避免 VIP 因重启丢失
-            tokio::spawn(rpc::restore_vip_on_boot(st.clone()));
-            // UDP :18631 广播发现应答 + mDNS 发布：只对“未入集群”的节点生效，
-            // 加入集群后自动闭嘴（集群通过 VIP 访问，不再暴露节点）。
-            tokio::spawn(discover::spawn_responder(st.clone()));
-            tokio::spawn(discover::spawn_mdns(st.clone()));
-            // 节点健康巡检 + 自动选主：5 秒一轮刷新各节点在线/数据库运行状态（重装库 → 未就绪）
-            tokio::spawn(rpc::spawn_peer_watch(st.clone()));
-            // 数据同步（日志传送）后台循环：主节点备份日志，从节点拉取并还原
-            tokio::spawn(sync::spawn_sync(st.clone()));
-            // 维护计划调度：定时备份/索引/日志/完整性检查/备份校验/清理，仅主节点执行
-            tokio::spawn(maintenance::spawn_scheduler(st.clone()));
-            // 启动时补登记本机实例归属到共享注册表
-            tokio::spawn(rpc::backfill_ownership(st.clone()));
-            // 老版本升级：拆分 ha_admin 管理账户 / ha_sys 集群通信账户
-            tokio::spawn(rpc::migrate_legacy_hasy(st.clone()));
-            // VIP 统一入口：VIP:1433 转发到本机 SQL 实例端口；VIP:18630 固定转发到本机 agent 实际端口
-            tokio::spawn(proxy::spawn_vip_proxy(st.clone()));
-            let app = rpc::router(st.clone());
-            let mut listeners = Vec::new();
-            let loopback = SocketAddr::from(([127, 0, 0, 1], port));
-            match tokio::net::TcpListener::bind(loopback).await {
-                Ok(l) => listeners.push(l),
-                Err(e) => tracing::warn!("loopback {} 监听失败: {}", loopback, e),
-            }
-            if let Ok(ip) = rpc::local_ip().parse::<std::net::IpAddr>() {
-                if !ip.is_loopback() {
-                    let lan = SocketAddr::new(ip, port);
-                    match tokio::net::TcpListener::bind(lan).await {
-                        Ok(l) => listeners.push(l),
-                        Err(e) => tracing::warn!("节点地址 {} 监听失败: {}", lan, e),
-                    }
-                }
-            }
-            if listeners.is_empty() {
-                return Err(anyhow::anyhow!("无法监听任何 agent 地址 :{}", port));
-            }
-            // TLS 自签证书 + 客户端 pin：所有 RPC 走 HTTPS，杜绝局域网明文调用/嗅探
-            let mut sans = vec![rpc::local_ip()];
-            {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(async {
+                let st = rpc::AppState::new(data_dir, 18630);
                 let c = st.cluster.read().await;
-                if !c.vip_rw.is_empty() { sans.push(c.vip_rw.clone()); }
-                if !c.vip_ro.is_empty() { sans.push(c.vip_ro.clone()); }
-            }
-            let (cert_pem, key_pem) = match security::load_or_create_identity(&data_dir, sans) {
-                Ok(v) => v,
-                Err(e) => return Err(anyhow::anyhow!("TLS 证书初始化失败：{}", e)),
-            };
-            let tls_cfg = match security::server_config(&cert_pem, &key_pem) {
-                Ok(c) => c,
-                Err(e) => return Err(anyhow::anyhow!("TLS 服务端配置失败：{}", e)),
-            };
-            let rustls_cfg = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(tls_cfg));
-            let mut join_handles = Vec::new();
-            for listener in listeners {
-                let app_c = app.clone();
-                let cfg = rustls_cfg.clone();
-                join_handles.push(tokio::spawn(async move {
-                    match listener.into_std() {
-                        Ok(std_listener) => {
-                            let _ = axum_server::from_tcp_rustls(std_listener, cfg)
-                                .serve(app_c.into_make_service_with_connect_info::<SocketAddr>())
-                                .await;
-                        }
-                        Err(e) => tracing::warn!("listener 转换失败：{}", e),
-                    }
-                }));
-            }
-            tracing::info!("ha-agent listening (HTTPS) on loopback/node ip port {}", port);
-            for h in join_handles {
-                let _ = h.await;
-            }
+                println!("{}", serde_json::to_string_pretty(&*c).unwrap());
+            });
+        }
+        Cmd::Serve { port, .. } => {
+            run_serve_entry(port, data_dir)?;
         }
         Cmd::Install { port } => {
-            if let Err(e) = service_install(port) {
+            if let Err(e) = service_install(port, &data_dir.to_string_lossy()) {
                 eprintln!("{}", e);
                 std::process::exit(1);
             }
@@ -206,26 +141,130 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 前台/服务统一入口：Windows 先尝试 SCM 服务模式，交互式（1063）回落前台；随后获取单实例锁。
+fn run_serve_entry(port: u16, data_dir: std::path::PathBuf) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if winservice::try_run_as_service(port, data_dir.clone()).map_err(anyhow::Error::msg)? {
+            return Ok(());
+        }
+    }
+    if let Err(e) = acquire_single_instance_lock() {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(serve_inner(port, data_dir, None))
+}
+
+/// 联合服务主体；stop 为 Windows 服务控制处理器用于请求退出的通知。
+pub(crate) async fn serve_inner(
+    port: u16,
+    data_dir: std::path::PathBuf,
+    stop: Option<std::sync::Arc<tokio::sync::Notify>>,
+) -> anyhow::Result<()> {
+    let st = rpc::AppState::new(data_dir.clone(), port);
+    // 进程重启后恢复 VIP（仅运行态），避免 VIP 因重启丢失
+    tokio::spawn(rpc::restore_vip_on_boot(st.clone()));
+    // UDP :18631 广播发现应答 + mDNS 发布：只对“未入集群”的节点生效，
+    // 加入集群后自动闭嘴（集群通过 VIP 访问，不再暴露节点）。
+    tokio::spawn(discover::spawn_responder(st.clone()));
+    tokio::spawn(discover::spawn_mdns(st.clone()));
+    // 节点健康巡检 + 自动选主：5 秒一轮刷新各节点在线/数据库运行状态（重装库 → 未就绪）
+    tokio::spawn(rpc::spawn_peer_watch(st.clone()));
+    // 数据同步（日志传送）后台循环：主节点备份日志，从节点拉取并还原
+    tokio::spawn(sync::spawn_sync(st.clone()));
+    // 维护计划调度：定时备份/索引/日志/完整性检查/备份校验/清理，仅主节点执行
+    tokio::spawn(maintenance::spawn_scheduler(st.clone()));
+    // 启动时补登记本机实例归属到共享注册表
+    tokio::spawn(rpc::backfill_ownership(st.clone()));
+    // 老版本升级：拆分 ha_admin 管理账户 / ha_sys 集群通信账户
+    tokio::spawn(rpc::migrate_legacy_hasy(st.clone()));
+    // VIP 统一入口：VIP:1433 转发到本机 SQL 实例端口；VIP:18630 固定转发到本机 agent 实际端口
+    tokio::spawn(proxy::spawn_vip_proxy(st.clone()));
+    let app = rpc::router(st.clone());
+    let mut listeners = Vec::new();
+    let loopback = SocketAddr::from(([127, 0, 0, 1], port));
+    match tokio::net::TcpListener::bind(loopback).await {
+        Ok(l) => listeners.push(l),
+        Err(e) => tracing::warn!("loopback {} 监听失败: {}", loopback, e),
+    }
+    if let Ok(ip) = rpc::local_ip().parse::<std::net::IpAddr>() {
+        if !ip.is_loopback() {
+            let lan = SocketAddr::new(ip, port);
+            match tokio::net::TcpListener::bind(lan).await {
+                Ok(l) => listeners.push(l),
+                Err(e) => tracing::warn!("节点地址 {} 监听失败: {}", lan, e),
+            }
+        }
+    }
+    if listeners.is_empty() {
+        return Err(anyhow::anyhow!("无法监听任何 agent 地址 :{}", port));
+    }
+    // TLS 自签证书 + 客户端 pin：所有 RPC 走 HTTPS，杜绝局域网明文调用/嗅探
+    let mut sans = vec![rpc::local_ip()];
+    {
+        let c = st.cluster.read().await;
+        if !c.vip_rw.is_empty() { sans.push(c.vip_rw.clone()); }
+        if !c.vip_ro.is_empty() { sans.push(c.vip_ro.clone()); }
+    }
+    let (cert_pem, key_pem) = match security::load_or_create_identity(&data_dir, sans) {
+        Ok(v) => v,
+        Err(e) => return Err(anyhow::anyhow!("TLS 证书初始化失败：{}", e)),
+    };
+    let tls_cfg = match security::server_config(&cert_pem, &key_pem) {
+        Ok(c) => c,
+        Err(e) => return Err(anyhow::anyhow!("TLS 服务端配置失败：{}", e)),
+    };
+    let rustls_cfg = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(tls_cfg));
+    let mut join_handles = Vec::new();
+    for listener in listeners {
+        let app_c = app.clone();
+        let cfg = rustls_cfg.clone();
+        join_handles.push(tokio::spawn(async move {
+            match listener.into_std() {
+                Ok(std_listener) => {
+                    let _ = axum_server::from_tcp_rustls(std_listener, cfg)
+                        .serve(app_c.into_make_service_with_connect_info::<SocketAddr>())
+                        .await;
+                }
+                Err(e) => tracing::warn!("listener 转换失败：{}", e),
+            }
+        }));
+    }
+    tracing::info!("ha-agent listening (HTTPS) on loopback/node ip port {}", port);
+    if let Some(stop) = stop {
+        tokio::select! {
+            _ = async { for h in join_handles { let _ = h.await; } } => {}
+            _ = stop.notified() => { tracing::info!("收到服务停止请求，准备退出"); }
+        }
+    } else {
+        for h in join_handles { let _ = h.await; }
+    }
+    Ok(())
+}
+
 /// 安装并启动本机系统服务（Windows SCM / Linux systemd），需管理员/root 身份。
-fn service_install(port: u16) -> Result<(), String> {
+/// data_dir 显式写入服务命令行，避免 LocalSystem 服务落到系统 profile 目录读不到当前集群数据。
+fn service_install(port: u16, data_dir: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("获取可执行文件路径失败：{}", e))?;
     let exe_str = exe.display().to_string();
     #[cfg(windows)]
     {
         const NAME: &str = "MssqlHAAgent";
-        crate::sys::service_install(NAME, "MssqlHA Agent", &exe_str, port)?;
-        println!("已安装并启动 Windows 服务 {}（{} serve --port {}）", NAME, exe_str, port);
+        crate::sys::service_install(NAME, "MssqlHA Agent", &exe_str, port, data_dir)?;
+        println!("已安装并启动 Windows 服务 {}（{} serve --port {} --data-dir \"{}\"）", NAME, exe_str, port, data_dir);
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        crate::sys::service_install("mssqlha-agent", "MssqlHA Agent", &exe_str, port)?;
-        println!("已安装并启用 systemd 服务 mssqlha-agent.service（{} serve --port {}）", exe_str, port);
+        crate::sys::service_install("mssqlha-agent", "MssqlHA Agent", &exe_str, port, data_dir)?;
+        println!("已安装并启用 systemd 服务 mssqlha-agent.service（{} serve --port {} --data-dir \"{}\"）", exe_str, port, data_dir);
         Ok(())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = exe_str;
+        let _ = (exe_str, data_dir);
         Err("当前平台不支持服务安装，仅支持 Windows / Linux systemd".into())
     }
 }
@@ -274,4 +313,3 @@ fn data_dir(_port: u16) -> std::path::PathBuf {
     }
     dir
 }
-
