@@ -593,6 +593,7 @@ podman compose up -d --build
 | SQL Server 初始化失败 | TCP 未开启/端口未发布；容器未设置 `MSSQL_SA_PASSWORD` 或 Agent 读不到；Linux 缺少 `mssql-server`/`mssql-conf`；SA 密码错误 | 本机 `127.0.0.1:<port>` TCP 探测；容器设置 `ACCEPT_EULA=Y` 和 `MSSQL_SA_PASSWORD` 并确认端口映射；在 Agent 环境变量/控制台中提供 SA 凭据；查看 Agent 运行日志 |
 | 尝试绑定/切换 VIP 后连接超时 | VIP 不在当前节点接口，ARP/二层隔离，VIP 冲突，防火墙未放行，或在多网卡主机选错网卡 | 确认 VIP 未被占用且与节点同网段；设置 `HA_SELF_IP` 指向正确网卡 IP；检查 `1433/TCP`、`18630/TCP` 入站规则 |
 | Windows 服务启动失败或数据不一致 | 未以管理员安装；服务未继承终端环境变量；数据目录权限不足或更换了数据目录 | 重新以管理员 `install`；容器 SQL 的变量写成系统环境变量后重启；查看服务状态和数据目录日志 |
+| 控制端显示 `localhost 拒绝连接` / `ERR_CONNECTION_REFUSED` | 运行了旧版或普通 `cargo build --release` 构建的控制端 exe（开发模式，会加载 `http://localhost:5174`） | 安装新版本控制端安装包，或使用 `ha-console/build.ps1` / `tauri build` 重新构建生产版 exe；不要单独分发 `cargo build --release` 产物 |
 | 再次启动控制端没有新窗口 | 单实例机制：已存在主窗口时会激活原窗口并退出新进程 | 正常行为，不需要处理 |
 | 控制端界面卡在连接状态 | Agent 不可达、证书/网络异常、VIP 正在切换 | 先用 `https://节点IP:18630/rpc` 检查可达性，再查看 Agent 运行日志和防火墙 |
 
@@ -626,13 +627,18 @@ cargo build --release --manifest-path ha-agent/Cargo.toml --bin ha-agent --bin h
 
 ### 构建控制端
 
-```bash
+控制端发布版必须通过 Tauri CLI 构建，才能启用 `custom-protocol` 并把前端资源内嵌到可执行文件中：
+
+```powershell
 npm --prefix ha-console/web ci
-npm --prefix ha-console/web run build
-cargo build --release --manifest-path ha-console/src-tauri/Cargo.toml
+pwsh -File ha-console/build.ps1
 ```
 
-前端开发模式：
+`build.ps1` 会调用 `tauri build`，并把产物复制为 `ha-console/dist/MssqlHA.exe`。也可以进入 `ha-console/web` 手动执行 `npx tauri build`。
+
+> 不要使用 `cargo build --release --manifest-path ha-console/src-tauri/Cargo.toml` 构建发布版：普通 cargo release 未启用 Tauri `custom-protocol`，生成的 exe 会加载 `http://localhost:5174`，Vite 未运行时显示“localhost 拒绝连接”。源码中已对该错误构建方式加入编译期拦截。
+
+前端开发模式（仅开发调试时使用）：
 
 ```bash
 npm --prefix ha-console/web run dev
