@@ -21,11 +21,11 @@ RUN apt-get update \
 # Container CLIs for container discovery / exec / cp and SA password fallback.
 RUN set -eux; \
     tmp="$(mktemp -d)"; \
-    curl -fsSL "${PODMAN_REMOTE_BASE}/v${PODMAN_REMOTE_VERSION}/podman-remote-static-linux_amd64.tar.gz" -o "$tmp/podman.tar.gz"; \
+    curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "${PODMAN_REMOTE_BASE}/v${PODMAN_REMOTE_VERSION}/podman-remote-static-linux_amd64.tar.gz" -o "$tmp/podman.tar.gz"; \
     tar -xzf "$tmp/podman.tar.gz" -C /usr/local/bin --strip-components=1; \
     mv /usr/local/bin/podman-remote-static-linux_amd64 /usr/local/bin/podman-remote; \
     ln -sf /usr/local/bin/podman-remote /usr/local/bin/podman; \
-    curl -fsSL "${DOCKER_CLI_BASE}/docker-${DOCKER_CLI_VERSION}.tgz" -o "$tmp/docker.tgz"; \
+    curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "${DOCKER_CLI_BASE}/docker-${DOCKER_CLI_VERSION}.tgz" -o "$tmp/docker.tgz"; \
     tar -xzf "$tmp/docker.tgz" -C "$tmp" --strip-components=1 docker/docker; \
     install -m 0755 "$tmp/docker" /usr/local/bin/docker; \
     rm -rf "$tmp"
