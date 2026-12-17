@@ -4,6 +4,9 @@ import { navigate, state } from '@/stores/app';
 import type { PageKey } from '@/types';
 import logoUrl from '@/assets/mssqlha.svg';
 
+declare const __APP_VERSION__: string;
+const version = __APP_VERSION__;
+
 const items: Array<{ key: PageKey; label: string; icon: any }> = [
   { key: 'cluster', label: '集群管理', icon: ServerIcon },
   { key: 'files', label: '备份文件', icon: FolderIcon },
@@ -27,7 +30,7 @@ function onBrandDrag(e: MouseEvent) { if (e.button !== 0) return; }
         <span>{{ item.label }}</span>
       </button>
     </nav>
-    <div class="sidebar-bottom"><span class="version">v0.1.0</span></div>
+    <div class="sidebar-bottom"><span class="version">v{{ version }}</span></div>
   </aside>
 </template>
 
