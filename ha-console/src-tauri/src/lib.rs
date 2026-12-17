@@ -231,9 +231,7 @@ async fn update_console(url: String, sha256: String, name: String) -> Result<Str
         }
     }
     // 安装器脱离本进程拉起后直接退出，由安装器接管后续；本函数成功时不再返回。
-    sys::detached_command(&target)
-        .spawn()
-        .map_err(|e| format!("启动更新包失败：{e}"))?;
+    sys::spawn_detached(&target, &[])?;
     std::process::exit(0);
 }
 

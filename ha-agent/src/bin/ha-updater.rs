@@ -128,7 +128,15 @@ fn pid_alive(pid: u32) -> bool {
         const STILL_ACTIVE: u32 = 259;
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() { return false; }
+            if h.is_null() {
+                let out = std::process::Command::new("cmd.exe")
+                    .args(["/c", &format!("tasklist /FI \"PID eq {}\" /FO CSV /NH", pid)])
+                    .output();
+                return match out {
+                    Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{}\"", pid)),
+                    Err(_) => true,
+                };
+            }
             let mut code = 0u32;
             let ok = GetExitCodeProcess(h, &mut code) != 0;
             CloseHandle(h);

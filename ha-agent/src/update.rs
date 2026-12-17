@@ -237,22 +237,24 @@ pub async fn apply_pkg(
         *p = UpdateProgress { phase: "applying".into(), file: path.to_string_lossy().to_string(), ..Default::default() };
     }
     st.push_log("info", "update", format!("更新已移交 ha-updater（目标版本 {}）：本进程即将退出，稍后以新版本归来", version)).await;
-    // detached 拉起 updater，把接力棒交出去；本进程退出后 updater 才动手
-    let mut cmd = crate::sys::detached_command(&updater);
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    cmd.arg("--exe").arg(&current_exe)
-        .arg("--new").arg(&path)
-        .arg("--sha").arg(sha.trim())
-        .arg("--port").arg(st.port.to_string())
-        .arg("--pid").arg(std::process::id().to_string())
-        .arg("--data-dir").arg(&st.data_dir)
-        .arg("--version").arg(version)
-        .arg("--result").arg(&result_path);
+    // detached 拉起 updater，把接力棒交出去；本进程退出后 updater 才动手（接口失败自动回落 cmd start）
+    let mut args: Vec<String> = vec![
+        "--exe".into(), current_exe.to_string_lossy().to_string(),
+        "--new".into(), path.to_string_lossy().to_string(),
+        "--sha".into(), sha.trim().to_string(),
+        "--port".into(), st.port.to_string(),
+        "--pid".into(), std::process::id().to_string(),
+        "--data-dir".into(), st.data_dir.to_string_lossy().to_string(),
+        "--version".into(), version.to_string(),
+        "--result".into(), result_path.to_string_lossy().to_string(),
+    ];
     if !updater_file.trim().is_empty() {
-        cmd.arg("--updater-new").arg(updater_file.trim())
-            .arg("--updater-sha").arg(updater_sha.trim());
+        args.push("--updater-new".into());
+        args.push(updater_file.trim().to_string());
+        args.push("--updater-sha".into());
+        args.push(updater_sha.trim().to_string());
     }
-    cmd.spawn().map_err(|e| format!("拉起升级程序失败：{}", e))?;
+    crate::sys::spawn_detached(&updater, &args)?;
     // 给 updater 一点时间完成 detached，再退出（避免父子进程树连带）
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     std::process::exit(0);

@@ -35,7 +35,7 @@ function sizeChange(v: number) {
     <span class="pager-info">第 {{ page }} / {{ totalPages }} 页 · {{ from }}-{{ to }} 条 / 共 {{ total }} 条</span>
     <t-button size="small" variant="outline" :disabled="page >= totalPages" @click="go(page + 1)">下一页</t-button>
     <t-button size="small" variant="outline" :disabled="page >= totalPages" @click="go(totalPages)">末页</t-button>
-    <t-select class="pager-size" :value="pageSize" :options="sizeOptions" @change="sizeChange" />
+    <t-select class="pager-size" size="small" :value="pageSize" :options="sizeOptions" @change="sizeChange" />
   </div>
 </template>
 

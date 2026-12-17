@@ -121,10 +121,10 @@ onUnmounted(() => {
       <t-button size="small" variant="outline" :loading="loadingLogs" @click="refreshLogs()" style="margin-left:auto">刷新日志</t-button>
     </div>
     <div class="logs-toolbar">
-      <t-select v-model="category" :options="categoryOptions" placeholder="全部分类" style="width:140px" />
-      <t-select v-model="level" :options="levelOptions" placeholder="全部级别" style="width:110px" />
-      <t-input v-model="keyword" type="search" placeholder="搜索关键字…" style="width:180px" />
-      <t-select v-model="pageSize" :options="pageSizeOptions" placeholder="每页条数" style="width:110px" @change="changePageSize" />
+      <t-select v-model="category" size="small" :options="categoryOptions" placeholder="全部分类" style="width:140px" />
+      <t-select v-model="level" size="small" :options="levelOptions" placeholder="全部级别" style="width:110px" />
+      <t-input v-model="keyword" size="small" type="search" placeholder="搜索关键字…" style="width:180px" />
+      <t-select v-model="pageSize" size="small" :options="pageSizeOptions" placeholder="每页条数" style="width:110px" @change="changePageSize" />
     </div>
     <div class="logs-body">
       <div v-for="(l, i) in logs" :key="`${page}-${i}`" :class="rowClass(l)">

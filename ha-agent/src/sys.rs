@@ -118,7 +118,7 @@ mod imp {
         out
     }
 
-    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+    fn api_local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
         let mut out = Vec::new();
         for a in adapters() {
             for item in a.ips.iter().take(a.ip_count).flatten() {
@@ -179,7 +179,7 @@ mod imp {
         }
     }
 
-    pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {
+    fn api_bind_vip(vip: &str, mask: &str) -> Result<String, String> {
         let vip_ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
         if vip_ip.is_loopback() || vip_ip.is_broadcast() { return Err("VIP 不能是回环或广播地址".into()); }
         let Some(ad) = adapter_for_primary() else { return Err("无法找到承载主地址的网卡".into()); };
@@ -213,7 +213,7 @@ mod imp {
         Err(format!("VIP {} 已添加但未进入 Preferred 状态", vip_ip))
     }
 
-    pub fn unbind_vip(vip: &str) -> Result<String, String> {
+    fn api_unbind_vip(vip: &str) -> Result<String, String> {
         let vip_ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
         let mut removed = 0usize;
         unsafe {
@@ -238,7 +238,7 @@ mod imp {
         else { Ok(format!("已解绑 VIP {}（{} 个地址项）", vip_ip, removed)) }
     }
 
-    pub fn list_sql_services() -> Result<Vec<String>, String> {
+    fn api_list_sql_services() -> Result<Vec<String>, String> {
         unsafe {
             let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
                 .map_err(|e| format!("打开 SCM 失败：{}", e))?;
@@ -274,7 +274,7 @@ mod imp {
         }
     }
 
-    pub fn restart_service(name: &str) -> Result<(), String> {
+    fn api_restart_service(name: &str) -> Result<(), String> {
         let wname = wide(name);
         unsafe {
             let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
@@ -317,7 +317,7 @@ mod imp {
         }
     }
 
-    pub fn service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
+    fn api_service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
         let wname = wide(name);
         let wdisplay = wide(display);
         let bin = format!("\"{}\" serve --port {} --data-dir \"{}\"", exe, port, data_dir);
@@ -347,7 +347,7 @@ mod imp {
         }
     }
 
-    pub fn service_uninstall(name: &str) -> Result<(), String> {
+    fn api_service_uninstall(name: &str) -> Result<(), String> {
         let wname = wide(name);
         unsafe {
             let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
@@ -363,7 +363,7 @@ mod imp {
         }
     }
 
-    pub fn firewall_ensure(name: &str, port: u16) -> Result<(), String> {
+    fn api_firewall_ensure(name: &str, port: u16) -> Result<(), String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
@@ -385,7 +385,7 @@ mod imp {
         }
     }
 
-    pub fn firewall_delete(name: &str) -> Result<(), String> {
+    fn api_firewall_delete(name: &str) -> Result<(), String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
@@ -400,71 +400,326 @@ mod imp {
         path.trim_start_matches("HKLM\\").trim_start_matches("HKEY_LOCAL_MACHINE\\").trim_start_matches("HKLM\\")
     }
 
-    pub fn reg_get_sz(path: &str, value: &str) -> Option<String> {
+    fn api_reg_get_sz(path: &str, value: &str) -> Option<String> {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let key = hklm.open_subkey_with_flags(reg_path(path), KEY_READ).ok()?;
         key.get_value::<String, _>(value).ok()
     }
 
-    pub fn reg_get_dword(path: &str, value: &str) -> Option<u32> {
+    fn api_reg_get_dword(path: &str, value: &str) -> Option<u32> {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let key = hklm.open_subkey_with_flags(reg_path(path), KEY_READ).ok()?;
         key.get_value::<u32, _>(value).ok()
     }
 
-    pub fn reg_set_sz(path: &str, value: &str, data: &str) -> Result<(), String> {
+    fn api_reg_set_sz(path: &str, value: &str, data: &str) -> Result<(), String> {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let (key, _) = hklm.create_subkey(reg_path(path)).map_err(|e| format!("打开/创建注册表项 {} 失败：{}", path, e))?;
         key.set_value(value, &data.to_string()).map_err(|e| format!("写注册表 {}\\{} 失败：{}", path, value, e))
     }
 
-    pub fn reg_set_dword(path: &str, value: &str, data: u32) -> Result<(), String> {
+    fn api_reg_set_dword(path: &str, value: &str, data: u32) -> Result<(), String> {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let (key, _) = hklm.create_subkey(reg_path(path)).map_err(|e| format!("打开/创建注册表项 {} 失败：{}", path, e))?;
         key.set_value(value, &data).map_err(|e| format!("写注册表 {}\\{} 失败：{}", path, value, e))
     }
 
-    pub fn detached_command(exe: &Path) -> std::process::Command {
+    fn api_detached_command(exe: &Path, args: &[String]) -> std::process::Command {
         use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new(exe);
+        c.args(args);
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         c
     }
+
+    fn run_ps(script: &str) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        c.creation_flags(0x08000000);
+        let out = c.output().map_err(|e| format!("PowerShell 启动失败：{}", e))?;
+        let so = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if out.status.success() { Ok(so) } else if !se.is_empty() { Err(se) } else { Err(so) }
+    }
+
+    fn run_cli(prog: &str, args: &[&str]) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new(prog);
+        c.args(args);
+        c.creation_flags(0x08000000);
+        let out = c.output().map_err(|e| format!("{} 启动失败：{}", prog, e))?;
+        let so = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if out.status.success() { Ok(so) } else if !se.is_empty() { Err(se) } else { Err(so) }
+    }
+
+    fn legacy_local_ipv4s() -> Vec<(Ipv4Addr, u8)> {
+        let ps = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress,PrefixLength | ForEach-Object { '{0} {1}' -f $_.IPAddress,$_.PrefixLength }";
+        let Ok(out) = run_ps(ps) else { return Vec::new(); };
+        let mut res = Vec::new();
+        for line in out.lines() {
+            let mut it = line.split_whitespace();
+            let (ip, plen) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            if let (Ok(a), Ok(p)) = (ip.parse::<Ipv4Addr>(), plen.parse::<u8>()) {
+                if !a.is_loopback() && !(a.octets()[0] == 169 && a.octets()[1] == 254) && (1..=32).contains(&p) && !res.iter().any(|(x, _)| *x == a) {
+                    res.push((a, p));
+                }
+            }
+        }
+        res.sort();
+        res
+    }
+
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+        let v = api_local_ipv4s_with_prefix();
+        if !v.is_empty() { v } else { legacy_local_ipv4s() }
+    }
+
+    pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {
+        match api_bind_vip(vip, mask) {
+            Ok(v) => Ok(v),
+            Err(api_err) => crate::net::legacy_bind_vip(vip, mask)
+                .map_err(|cli_err| format!("接口失败：{}；CLI 兜底失败：{}", api_err, cli_err)),
+        }
+    }
+    pub fn unbind_vip(vip: &str) -> Result<String, String> {
+        match api_unbind_vip(vip) {
+            Ok(v) => Ok(v),
+            Err(api_err) => crate::net::legacy_unbind_vip(vip)
+                .map_err(|cli_err| format!("接口失败：{}；CLI 兜底失败：{}", api_err, cli_err)),
+        }
+    }
+
+    fn legacy_list_sql_services() -> Result<Vec<String>, String> {
+        if let Ok(out) = run_ps("(Get-Service 'MSSQL*').Name") {
+            let mut v: Vec<String> = out.lines().map(|l| l.trim().to_string()).filter(|s| {
+                let u = s.to_ascii_uppercase(); u == "MSSQLSERVER" || u.starts_with("MSSQL$")
+            }).collect();
+            v.sort(); v.dedup();
+            return Ok(v);
+        }
+        let out = run_cli("sc.exe", &["query", "type=", "service", "state=", "all"])?;
+        let mut v: Vec<String> = out.lines().filter_map(|l| l.trim().strip_prefix("SERVICE_NAME:").map(|s| s.trim().to_string())).filter(|s| {
+            let u = s.to_ascii_uppercase(); u == "MSSQLSERVER" || u.starts_with("MSSQL$")
+        }).collect();
+        v.sort(); v.dedup(); Ok(v)
+    }
+    pub fn list_sql_services() -> Result<Vec<String>, String> {
+        match api_list_sql_services() {
+            Ok(v) if !v.is_empty() => Ok(v),
+            Ok(_) => legacy_list_sql_services(),
+            Err(e) => legacy_list_sql_services().map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+
+    fn legacy_restart_service(name: &str) -> Result<(), String> {
+        let script = format!("Restart-Service '{}' -Force", name.replace('\'', "''"));
+        if run_ps(&script).is_ok() { return Ok(()); }
+        let _ = run_cli("sc.exe", &["stop", name]);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        run_cli("sc.exe", &["start", name]).map(|_| ())
+    }
+    pub fn restart_service(name: &str) -> Result<(), String> {
+        match api_restart_service(name) {
+            Ok(()) => Ok(()),
+            Err(e) => legacy_restart_service(name).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+
+    fn legacy_service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
+        let bin = format!("\"{}\" serve --port {} --data-dir \"{}\"", exe, port, data_dir);
+        let _ = run_cli("sc.exe", &["stop", name]);
+        let _ = run_cli("sc.exe", &["delete", name]);
+        run_cli("sc.exe", &["create", name, "binPath=", &bin, "start=", "auto", "DisplayName=", display])?;
+        run_cli("sc.exe", &["start", name]).map(|_| ())
+    }
+    pub fn service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
+        match api_service_install(name, display, exe, port, data_dir) {
+            Ok(()) => Ok(()),
+            Err(e) => legacy_service_install(name, display, exe, port, data_dir)
+                .map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+    fn legacy_service_uninstall(name: &str) -> Result<(), String> {
+        let _ = run_cli("sc.exe", &["stop", name]);
+        run_cli("sc.exe", &["delete", name]).map(|_| ())
+    }
+    pub fn service_uninstall(name: &str) -> Result<(), String> {
+        match api_service_uninstall(name) {
+            Ok(()) => Ok(()),
+            Err(e) => legacy_service_uninstall(name).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+
+    fn legacy_firewall_ensure(name: &str, port: u16) -> Result<(), String> {
+        let _ = run_cli("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={}", name)]);
+        run_cli("netsh", &["advfirewall", "firewall", "add", "rule", &format!("name={}", name), "dir=in", "action=allow", "protocol=TCP", &format!("localport={}", port)])
+            .map(|_| ())
+    }
+    pub fn firewall_ensure(name: &str, port: u16) -> Result<(), String> {
+        match api_firewall_ensure(name, port) {
+            Ok(()) => Ok(()),
+            Err(e) => legacy_firewall_ensure(name, port).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+    pub fn firewall_delete(name: &str) -> Result<(), String> {
+        match api_firewall_delete(name) {
+            Ok(()) => Ok(()),
+            Err(e) => run_cli("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={}", name)])
+                .map(|_| ()).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+
+    fn legacy_reg_query(path: &str, value: &str) -> Option<String> {
+        let out = run_cli("reg", &["query", path, "/v", value]).ok()?;
+        for line in out.lines() {
+            if line.trim().starts_with(value) {
+                let rest = line.split("REG_").nth(1)?;
+                if let Some(pos) = rest.find(char::is_whitespace) {
+                    return Some(rest[pos..].trim().to_string());
+                }
+            }
+        }
+        None
+    }
+    pub fn reg_get_sz(path: &str, value: &str) -> Option<String> {
+        api_reg_get_sz(path, value).or_else(|| legacy_reg_query(path, value))
+    }
+    pub fn reg_get_dword(path: &str, value: &str) -> Option<u32> {
+        if let Some(v) = api_reg_get_dword(path, value) { return Some(v); }
+        let s = legacy_reg_query(path, value)?;
+        let s = s.trim();
+        if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u32::from_str_radix(h, 16).ok()
+        } else { s.parse().ok() }
+    }
+    fn legacy_reg_set(path: &str, value: &str, ty: &str, data: &str) -> Result<(), String> {
+        run_cli("reg", &["add", path, "/v", value, "/t", ty, "/d", data, "/f"]).map(|_| ())
+    }
+    pub fn reg_set_sz(path: &str, value: &str, data: &str) -> Result<(), String> {
+        match api_reg_set_sz(path, value, data) {
+            Ok(()) => Ok(()),
+            Err(e) => legacy_reg_set(path, value, "REG_SZ", data).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+    pub fn reg_set_dword(path: &str, value: &str, data: u32) -> Result<(), String> {
+        match api_reg_set_dword(path, value, data) {
+            Ok(()) => Ok(()),
+            Err(e) => legacy_reg_set(path, value, "REG_DWORD", &data.to_string()).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+
+    pub fn spawn_detached(exe: &Path, args: &[String]) -> Result<(), String> {
+        match api_detached_command(exe, args).spawn() {
+            Ok(_) => Ok(()),
+            Err(api_err) => {
+                let mut c = std::process::Command::new("cmd.exe");
+                c.args(["/c", "start", ""]).arg(exe).args(args);
+                c.spawn().map(|_| ()).map_err(|cli_err| format!("拉起失败（接口：{}；cmd 兜底：{}）", api_err, cli_err))
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
     use std::net::Ipv4Addr;
+    use std::process::Command;
 
-    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> { linux_net::local_ipv4s_with_prefix() }
+    fn legacy_local_ipv4s() -> Vec<(Ipv4Addr, u8)> {
+        let out = Command::new("sh")
+            .args(["-c", "ip -4 -o addr show 2>/dev/null; hostname -I 2>/dev/null"])
+            .output().ok();
+        let Some(out) = out else { return Vec::new(); };
+        let mut res: Vec<(Ipv4Addr, u8)> = Vec::new();
+        let text = String::from_utf8_lossy(&out.stdout);
+        for tok in text.split_whitespace() {
+            let t = tok.trim().trim_end_matches('/');
+            let (ip_s, plen_s) = t.split_once('/').map(|(a, b)| (a, Some(b))).unwrap_or((t, None));
+            if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
+                let plen = plen_s.and_then(|x| x.parse::<u8>().ok()).unwrap_or(24);
+                if !ip.is_loopback() && !(ip.octets()[0] == 169 && ip.octets()[1] == 254) && !res.iter().any(|(x, _)| *x == ip) {
+                    res.push((ip, plen));
+                }
+            }
+        }
+        res.sort();
+        res
+    }
+
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+        let v = linux_net::local_ipv4s_with_prefix();
+        if !v.is_empty() { v } else { legacy_local_ipv4s() }
+    }
     pub fn local_ipv4s() -> Vec<String> { local_ipv4s_with_prefix().into_iter().map(|(ip, _)| ip.to_string()).collect() }
-    pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> { linux_net::bind_vip(vip, mask) }
-    pub fn unbind_vip(vip: &str) -> Result<String, String> { linux_net::unbind_vip(vip) }
+    pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {
+        match linux_net::bind_vip(vip, mask) {
+            Ok(v) => Ok(v),
+            Err(api_err) => crate::net::legacy_bind_vip(vip, mask)
+                .map_err(|cli_err| format!("接口失败：{}；CLI 兜底失败：{}", api_err, cli_err)),
+        }
+    }
+    pub fn unbind_vip(vip: &str) -> Result<String, String> {
+        match linux_net::unbind_vip(vip) {
+            Ok(v) => Ok(v),
+            Err(api_err) => crate::net::legacy_unbind_vip(vip)
+                .map_err(|cli_err| format!("接口失败：{}；CLI 兜底失败：{}", api_err, cli_err)),
+        }
+    }
     pub fn list_sql_services() -> Result<Vec<String>, String> { Ok(vec!["mssql-server".into()]) }
-    pub fn restart_service(name: &str) -> Result<(), String> { systemd_restart(name) }
-    pub fn stop_service(name: &str) -> Result<(), String> { systemd_stop(name) }
+    pub fn restart_service(name: &str) -> Result<(), String> {
+        match dbus_systemd::call_unit("RestartUnit", name) {
+            Ok(()) => Ok(()),
+            Err(api_err) => Command::new("systemctl").args(["restart", name]).status()
+                .map_err(|e| format!("接口失败：{}；systemctl 兜底失败：{}", api_err, e))
+                .and_then(|s| if s.success() { Ok(()) } else { Err(format!("接口失败：{}；systemctl restart 失败", api_err)) }),
+        }
+    }
+    pub fn stop_service(name: &str) -> Result<(), String> {
+        match dbus_systemd::call_unit("StopUnit", name) {
+            Ok(()) => Ok(()),
+            Err(api_err) => Command::new("systemctl").args(["stop", name]).status()
+                .map_err(|e| format!("接口失败：{}；systemctl 兜底失败：{}", api_err, e))
+                .and_then(|s| if s.success() { Ok(()) } else { Err(format!("接口失败：{}；systemctl stop 失败", api_err)) }),
+        }
+    }
     pub fn service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
         let unit_path = format!("/etc/systemd/system/{}.service", name);
         let unit = format!(
             "[Unit]\nDescription={}\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --port {} --data-dir \"{}\"\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
             display, exe, port, data_dir);
         std::fs::write(&unit_path, unit).map_err(|e| format!("写 systemd 单元失败（需 root 权限）：{}", e))?;
-        systemd_reload()?;
-        systemd_enable_now(name)?;
+        let api_res = (|| -> Result<(), String> {
+            dbus_systemd::reload()?;
+            dbus_systemd::enable_unit(name)?;
+            let _ = dbus_systemd::call_unit("StartUnit", name);
+            Ok(())
+        })();
+        if let Err(api_err) = api_res {
+            let unit_name = format!("{}.service", name);
+            let st1 = Command::new("systemctl").args(["daemon-reload"]).status();
+            let st2 = Command::new("systemctl").args(["enable", "--now", &unit_name]).status();
+            if !matches!((st1, st2), (Ok(a), Ok(b)) if a.success() && b.success()) {
+                return Err(format!("接口失败：{}；systemctl 兜底失败", api_err));
+            }
+        }
         Ok(())
     }
     pub fn service_uninstall(name: &str) -> Result<(), String> {
-        let _ = systemd_disable_now(name);
+        let unit_name = format!("{}.service", name);
+        let _ = Command::new("systemctl").args(["disable", "--now", &unit_name]).status();
         let unit_path = format!("/etc/systemd/system/{}.service", name);
         match std::fs::remove_file(&unit_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("删除 systemd 单元失败（需 root 权限）：{}", e)),
         }
-        let _ = systemd_reload();
+        let _ = Command::new("systemctl").args(["daemon-reload"]).status();
         Ok(())
     }
     pub fn firewall_ensure(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
@@ -477,19 +732,8 @@ mod imp {
         if pid == 0 { return false; }
         unsafe { libc::kill(pid as i32, 0) == 0 }
     }
-    pub fn detached_command(exe: &std::path::Path) -> std::process::Command { std::process::Command::new(exe) }
-
-    fn systemd_restart(name: &str) -> Result<(), String> { dbus_systemd::call_unit("RestartUnit", name) }
-    fn systemd_stop(name: &str) -> Result<(), String> { dbus_systemd::call_unit("StopUnit", name) }
-    fn systemd_reload() -> Result<(), String> { dbus_systemd::reload() }
-    fn systemd_enable_now(name: &str) -> Result<(), String> {
-        dbus_systemd::enable_unit(name)?;
-        let _ = dbus_systemd::call_unit("StartUnit", name);
-        Ok(())
-    }
-    fn systemd_disable_now(name: &str) -> Result<(), String> {
-        let _ = dbus_systemd::call_unit("StopUnit", name);
-        dbus_systemd::disable_unit(name)
+    pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
+        Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| format!("拉起失败：{}", e))
     }
 
     mod linux_net {

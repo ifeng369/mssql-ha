@@ -250,12 +250,12 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); });
     <t-dialog v-model:visible="showEdit" :header="form.id ? '编辑维护计划' : '新建维护计划'" width="520px" :footer="false">
       <div style="display:flex;flex-direction:column;gap:10px;padding:6px 0">
         <div class="grid2">
-          <div>计划名称<t-input v-model="form.name" placeholder="留空自动生成" style="margin-top:4px" /></div>
+          <div>计划名称<t-input v-model="form.name" placeholder="留空自动生成" style="width:100%;margin-top:4px" /></div>
           <div>任务类型
-            <t-select v-model="form.kind" :options="kindOptions" placeholder="选择任务类型" style="margin-top:4px" />
+            <t-select v-model="form.kind" :options="kindOptions" placeholder="选择任务类型" style="width:100%;margin-top:4px" />
           </div>
           <div>数据库
-            <t-select v-model="form.db" :options="dbChoices.map((d) => ({ label: d, value: d }))" :disabled="form.kind === 'cleanup'" :placeholder="dbChoices.length ? '选择数据库' : '暂无可用数据库'" style="margin-top:4px" />
+            <t-select v-model="form.db" :options="dbChoices.map((d) => ({ label: d, value: d }))" :disabled="form.kind === 'cleanup'" :placeholder="dbChoices.length ? '选择数据库' : '暂无可用数据库'" style="width:100%;margin-top:4px" />
           </div>
           <div>执行周期
             <t-input-number v-model="form.period" :min="1" :max="30" suffix="天" style="width:100%;margin-top:4px" />
@@ -298,7 +298,10 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); });
 .muted{font-size:12.5px;color:#8a94a6}
 .empty{color:#9aa3b2;font-size:12px;text-align:center;padding:20px}
 .hint{font-size:12px;color:#5c6675;background:#f7f9fc;border:1px solid #e8ecf3;border-radius:6px;padding:8px 10px;line-height:1.65;margin-top:10px}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;width:100%;box-sizing:border-box}
+.grid2>div{min-width:0;box-sizing:border-box}
+.grid2 :deep(.t-select),.grid2 :deep(.t-input),.grid2 :deep(.t-input-number){width:100%!important;min-width:0;box-sizing:border-box}
+:deep(.t-dialog__body){overflow-x:hidden}
 .fill-tabs{display:flex;flex-direction:column;flex:1;min-height:0}
 :deep(.t-tabs__content){flex:1;min-height:0}
 :deep(.t-tab-panel){height:100%}

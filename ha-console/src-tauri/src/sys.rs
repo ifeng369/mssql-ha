@@ -1,26 +1,22 @@
-//! 宿主机网卡枚举：Win32 GetAdaptersAddresses / Linux getifaddrs；不调用 PowerShell/sh。
+//! 宿主机网卡枚举与进程拉起：接口优先，失败回落 PowerShell/sh 或 cmd start。
 
 #[cfg(windows)]
 mod imp {
     use std::net::Ipv4Addr;
+    use std::os::windows::process::CommandExt;
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
         GET_ADAPTERS_ADDRESSES_FLAGS,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+    fn api_ipv4s() -> Vec<(Ipv4Addr, u8)> {
         let mut size = 0u32;
-        let flags = GET_ADAPTERS_ADDRESSES_FLAGS(GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0);
-        let flags = GET_ADAPTERS_ADDRESSES_FLAGS(flags.0 | windows::Win32::NetworkManagement::IpHelper::GAA_FLAG_INCLUDE_PREFIX.0);
-        unsafe {
-            let _ = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, None, &mut size);
-        }
+        let flags = GET_ADAPTERS_ADDRESSES_FLAGS(GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0 | GAA_FLAG_INCLUDE_PREFIX.0);
+        unsafe { let _ = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, None, &mut size); }
         if size == 0 { return Vec::new(); }
         let mut buf = vec![0u8; size as usize];
-        let ret = unsafe {
-            GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut _), &mut size)
-        };
+        let ret = unsafe { GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut _), &mut size) };
         if ret != 0 { return Vec::new(); }
         let mut out = Vec::new();
         unsafe {
@@ -49,14 +45,42 @@ mod imp {
         out
     }
 
-    pub fn detached_command(exe: &std::path::Path) -> std::process::Command {
-        use std::os::windows::process::CommandExt;
+    fn legacy_ipv4s() -> Vec<(Ipv4Addr, u8)> {
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress,PrefixLength | ForEach-Object { '{0} {1}' -f $_.IPAddress,$_.PrefixLength }"]);
+        c.creation_flags(0x08000000);
+        let Ok(out) = c.output() else { return Vec::new(); };
+        let mut res = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut it = line.split_whitespace();
+            let (ip, plen) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            if let (Ok(a), Ok(p)) = (ip.parse::<Ipv4Addr>(), plen.parse::<u8>()) {
+                if !a.is_loopback() && !(a.octets()[0] == 169 && a.octets()[1] == 254) && (1..=32).contains(&p) && !res.iter().any(|(x, _)| *x == a) {
+                    res.push((a, p));
+                }
+            }
+        }
+        res
+    }
+
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+        let v = api_ipv4s();
+        if !v.is_empty() { v } else { legacy_ipv4s() }
+    }
+
+    pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
         let mut c = std::process::Command::new(exe);
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        c
+        c.args(args);
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.creation_flags(0x00000008 | 0x00000200 | 0x08000000);
+        match c.spawn() {
+            Ok(_) => Ok(()),
+            Err(api_err) => {
+                let mut cmd = std::process::Command::new("cmd.exe");
+                cmd.args(["/c", "start", ""]).arg(exe).args(args);
+                cmd.spawn().map(|_| ()).map_err(|e| format!("拉起失败（接口：{}；cmd 兜底：{}）", api_err, e))
+            }
+        }
     }
 }
 
@@ -64,7 +88,7 @@ mod imp {
 mod imp {
     use std::net::Ipv4Addr;
 
-    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+    fn api_ipv4s() -> Vec<(Ipv4Addr, u8)> {
         unsafe {
             let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
             if libc::getifaddrs(&mut ifap) != 0 { return Vec::new(); }
@@ -92,8 +116,29 @@ mod imp {
         }
     }
 
-    pub fn detached_command(exe: &std::path::Path) -> std::process::Command {
-        std::process::Command::new(exe)
+    fn legacy_ipv4s() -> Vec<(Ipv4Addr, u8)> {
+        let Ok(out) = std::process::Command::new("sh")
+            .args(["-c", "hostname -I 2>/dev/null; ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1"])
+            .output() else { return Vec::new(); };
+        let mut res = Vec::new();
+        for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+            let t = tok.trim().split('/').next().unwrap_or("");
+            if let Ok(ip) = t.parse::<Ipv4Addr>() {
+                if !ip.is_loopback() && !(ip.octets()[0] == 169 && ip.octets()[1] == 254) && !res.iter().any(|(x, _)| *x == ip) {
+                    res.push((ip, 24));
+                }
+            }
+        }
+        res
+    }
+
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+        let v = api_ipv4s();
+        if !v.is_empty() { v } else { legacy_ipv4s() }
+    }
+
+    pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
+        std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| format!("拉起失败：{}", e))
     }
 }
 
@@ -101,7 +146,9 @@ mod imp {
 mod imp {
     use std::net::Ipv4Addr;
     pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> { Vec::new() }
-    pub fn detached_command(exe: &std::path::Path) -> std::process::Command { std::process::Command::new(exe) }
+    pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
+        std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
 }
 
 pub use imp::*;

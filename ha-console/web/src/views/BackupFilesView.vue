@@ -119,15 +119,66 @@ const planning = ref(false);
 const restoring = ref(false);
 const result = ref<any>(null);
 const form = reactive({ db: '', port: 0 as number, targetTime: '', newName: '' });
+const restoreLo = ref<number | null>(null);
+const restoreHi = ref<number | null>(null);
 function restoreTimeMs(s: string) {
   const t = new Date((s || '').replace(' ', 'T')).getTime();
   return Number.isNaN(t) ? null : t;
 }
-function disableRestoreDate(d: Date) {
+function asDate(v: any): Date | null {
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function dayStart(ms: number) {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+function disableRestoreDate(v: any) {
+  const d = asDate(v);
+  if (!d) return false;
   const t = d.getTime();
-  const lo = restoreTimeMs(plan.value?.earliest || '');
-  const hi = restoreTimeMs(plan.value?.latest || '');
-  return (lo != null && t < lo) || (hi != null && t > hi);
+  if (restoreLo.value == null && restoreHi.value == null) return false;
+  const day = dayStart(t);
+  if (restoreLo.value != null && day < dayStart(restoreLo.value)) return true;
+  if (restoreHi.value != null && day > dayStart(restoreHi.value)) return true;
+  return false;
+}
+function disableRestoreTime(v: any) {
+  const d = asDate(v);
+  if (!d) return {};
+  const selDay = dayStart(d.getTime());
+  const out: { hour?: number[]; minute?: number[]; second?: number[] } = {};
+  const addRange = (arr: number[] | undefined, from: number, to: number) => {
+    const res = arr ?? [];
+    for (let i = from; i <= to; i++) if (!res.includes(i)) res.push(i);
+    return res;
+  };
+  if (restoreLo.value != null) {
+    const loDay = dayStart(restoreLo.value);
+    if (selDay < loDay) return { hour: Array.from({ length: 24 }, (_, i) => i), minute: Array.from({ length: 60 }, (_, i) => i), second: Array.from({ length: 60 }, (_, i) => i) };
+    if (selDay === loDay) {
+      const lo = new Date(restoreLo.value);
+      out.hour = addRange(out.hour, 0, lo.getHours() - 1);
+      if (d.getHours() === lo.getHours()) {
+        out.minute = addRange(out.minute, 0, lo.getMinutes() - 1);
+        if (d.getMinutes() === lo.getMinutes()) out.second = addRange(out.second, 0, lo.getSeconds() - 1);
+      }
+    }
+  }
+  if (restoreHi.value != null) {
+    const hiDay = dayStart(restoreHi.value);
+    if (selDay > hiDay) return { hour: Array.from({ length: 24 }, (_, i) => i), minute: Array.from({ length: 60 }, (_, i) => i), second: Array.from({ length: 60 }, (_, i) => i) };
+    if (selDay === hiDay) {
+      const hi = new Date(restoreHi.value);
+      out.hour = addRange(out.hour, hi.getHours() + 1, 23);
+      if (d.getHours() === hi.getHours()) {
+        out.minute = addRange(out.minute, hi.getMinutes() + 1, 59);
+        if (d.getMinutes() === hi.getMinutes()) out.second = addRange(out.second, hi.getSeconds() + 1, 59);
+      }
+    }
+  }
+  return out;
 }
 const restoreConfirmText = computed(() =>
   `将把数据库 ${form.db} 恢复到新数据库 ${form.newName.trim()}（目标时间 ${plan.value?.targetTime || ''}）。不会覆盖或修改原数据库，是否继续？`);
@@ -141,6 +192,8 @@ function openRestore(src?: any) {
   form.port = pick.port;
   form.targetTime = pick.latest || '';
   form.newName = `${pick.db}_pitr_${nowStamp()}`;
+  restoreLo.value = restoreTimeMs(pick.earliest || '');
+  restoreHi.value = restoreTimeMs(pick.latest || '');
   showRestore.value = true;
   void loadPlan();
 }
@@ -149,7 +202,12 @@ async function loadPlan() {
   planning.value = true;
   try {
     const t = form.targetTime.replace('T', ' ');
-    plan.value = await api.restoreChainPlan(form.db, form.port || undefined, t || undefined);
+    const p = await api.restoreChainPlan(form.db, form.port || undefined, t || undefined);
+    plan.value = p;
+    const lo = typeof p?.earliestEpoch === 'number' ? p.earliestEpoch * 1000 : restoreTimeMs(p?.earliest || '');
+    const hi = typeof p?.latestEpoch === 'number' ? p.latestEpoch * 1000 : restoreTimeMs(p?.latest || '');
+    if (lo != null) restoreLo.value = lo;
+    if (hi != null) restoreHi.value = hi;
   } catch (e) {
     plan.value = null;
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
@@ -213,7 +271,7 @@ onMounted(() => { void refresh(); void loadHistory(); });
                 <template #db="{ row }">{{ row.db || '—' }}</template>
                 <template #mtime="{ row }">{{ row.mtime || '—' }}</template>
                 <template #kind="{ row }">
-                  <t-tag size="small" variant="outline" :theme="row.kind==='FULL' ? 'primary' : 'default'">{{ row.kind }}</t-tag>
+                  <t-tag size="small" variant="outline" :theme="row.kind==='FULL' ? 'primary' : 'default'">{{ row.kind === 'LOG' ? 'Log' : row.kind === 'FULL' ? 'Full' : row.kind }}</t-tag>
                   <t-tag v-if="row.protected" size="small" variant="outline" theme="success" style="margin-left:4px">受保护</t-tag>
                   <t-tag v-if="row.source==='manual'" size="small" variant="outline" theme="warning" style="margin-left:4px">手工</t-tag>
                 </template>
@@ -274,7 +332,7 @@ onMounted(() => { void refresh(); void loadHistory(); });
           <div>源数据库<t-input v-model="form.db" disabled style="margin-top:4px" /></div>
           <div>目标实例端口<t-input v-model.number="form.port" disabled style="margin-top:4px" /></div>
           <div>目标时间
-            <t-date-picker v-model="form.targetTime" enable-time-picker value-type="YYYY-MM-DD HH:mm:ss" format="YYYY-MM-DD HH:mm:ss" placeholder="选择目标时间" style="width:100%;margin-top:4px" :disable-date="disableRestoreDate" @change="loadPlan" />
+            <t-date-picker v-model="form.targetTime" enable-time-picker value-type="YYYY-MM-DD HH:mm:ss" format="YYYY-MM-DD HH:mm:ss" placeholder="选择目标时间" style="width:100%;margin-top:4px" :disable-date="disableRestoreDate" :disable-time="disableRestoreTime" @change="loadPlan" />
           </div>
           <div>新数据库名<t-input v-model="form.newName" placeholder="例如 test_pitr_20261216_1030" style="margin-top:4px" /></div>
         </div>
@@ -282,11 +340,7 @@ onMounted(() => { void refresh(); void loadHistory(); });
         <div v-if="plan" class="plan-box">
           <div v-if="!plan.ready" style="color:#d54941">{{ plan.reason || '当前没有可用恢复链' }}</div>
           <template v-else>
-            <div class="plan-line"><b>可用时间窗：</b>{{ plan.earliest }} ~ {{ plan.latest }}</div>
-            <div class="plan-line"><b>选中完整备份：</b>{{ plan.fullFile }}（{{ plan.earliest }}）</div>
-            <div class="plan-line"><b>将应用日志：</b>{{ plan.logCount }} / {{ plan.totalLogs }} 条；最后恢复到 {{ plan.actualTime }}</div>
-            <div class="plan-line"><b>精确时间边界：</b>{{ plan.useStopAt ? '使用 STOPAT 截断到最后一条日志内目标时间' : '恢复到最新日志备份结束点' }}</div>
-            <div class="plan-line"><b>操作方式：</b>仅创建新库 {{ form.newName || '（请填写）' }}，原库保持在线；失败只清理本次新库。</div>
+            <div class="plan-line"><b>备份日志：</b>{{ plan.logCount }} / {{ plan.totalLogs }} 条；最后恢复到 {{ plan.actualTime }}</div>
           </template>
         </div>
         <div v-if="result" class="result-box">
