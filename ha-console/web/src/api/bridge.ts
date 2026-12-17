@@ -130,7 +130,7 @@ export const api = {
   logs: (tail = 300) => call<{ lines: LogLine[]; total?: number }>('logs.read', { tail }),
   logsPaged: (params: { page: number; pageSize: number; category?: string; level?: string; q?: string; from?: string; to?: string }) =>
     call<{ lines: LogLine[]; total: number; page: number; pageSize: number; totalPages: number }>('logs.read', params),
-  updateCheck: () => call<UpdateCheck>('app.update.check', {}, 30000),
+  updateCheck: (proxy = '') => call<UpdateCheck>('app.update.check', { proxy }, 30000),
   updateStatus: () => call<UpdateStatus>('app.update.status', {}),
   updateDownload: (url: string, name: string, sha256: string, size: number) =>
     call<{ file: string; received: number }>('app.update.download', { url, name, sha256, size }, 0),

@@ -3,14 +3,17 @@ import { computed, ref } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
-import type { HaNode, UpdateAsset, UpdateCheck } from '@/types';
+import type { HaNode, UpdateAsset, UpdateCheck, UpdatePlatformAssets } from '@/types';
 
+declare const __APP_VERSION__: string;
+const consoleVersion = __APP_VERSION__;
+
+const proxy = ref('');
 const check = ref<UpdateCheck | null>(null);
 const checking = ref(false);
 const consoleBusy = ref(false);
-const relayBusy = ref(false);
+const agentBusy = ref(false);
 const relayLog = ref<string[]>([]);
-const updatedNodes = ref<Set<string>>(new Set());
 
 function verCmp(a: string, b: string): number {
   const pa = a.split('.').map((x) => parseInt(x, 10) || 0);
@@ -38,20 +41,53 @@ function needUpdate(n: HaNode): boolean {
 
 function normalizeAsset(a: UpdateAsset | null | undefined): UpdateAsset | null {
   if (!a) return null;
-  return { ...a, name: a.name || a.file || '', size: a.size ?? 0 };
+  return { ...a, name: a.name || a.file || '', size: Number(a.size) || 0 };
 }
 
+function normalizeCheck(raw: UpdateCheck): UpdateCheck {
+  const agents: Record<string, UpdatePlatformAssets> = {};
+  for (const [platform, p] of Object.entries(raw.agents || {})) {
+    agents[platform] = {
+      agent: normalizeAsset(p?.agent),
+      updater: normalizeAsset(p?.updater),
+    };
+  }
+  let agent = normalizeAsset(raw.agent);
+  let updater = normalizeAsset(raw.updater);
+  if (!agent) agent = agents.windows?.agent ?? null;
+  if (!updater) updater = agents.windows?.updater ?? null;
+  if (!agents.windows && (agent || updater)) agents.windows = { agent, updater };
+  return {
+    ...raw,
+    agent,
+    updater,
+    console: normalizeAsset(raw.console),
+    agents,
+  };
+}
+
+const hasAgentAssets = computed(() => {
+  const agents = check.value?.agents || {};
+  return Object.values(agents).some((p) => !!p?.agent && !!p?.updater);
+});
+const consoleNeedsUpdate = computed(() => {
+  const c = check.value;
+  return !!c && !!c.console && verCmp(c.latest, consoleVersion) > 0;
+});
+const agentNeedsUpdate = computed(() => {
+  const c = check.value;
+  if (!c || !hasAgentAssets.value) return false;
+  return c.hasUpdate || nodes.value.some((n) => n.online && needUpdate(n));
+});
+const hasAnyUpdate = computed(() => consoleNeedsUpdate.value || agentNeedsUpdate.value);
+
 async function doCheck() {
+  if (checking.value) return;
   checking.value = true;
   try {
-    const r = await api.updateCheck();
-    check.value = {
-      ...r,
-      agent: normalizeAsset(r.agent),
-      updater: normalizeAsset(r.updater),
-      console: normalizeAsset(r.console),
-    };
-    if (!check.value.hasUpdate) MessagePlugin.success('已是最新版本');
+    const data = await api.updateCheck(proxy.value.trim());
+    check.value = normalizeCheck(data);
+    if (!consoleNeedsUpdate.value && !agentNeedsUpdate.value) MessagePlugin.success('已是最新版本');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -62,9 +98,9 @@ async function doCheck() {
 async function updateConsoleNow(a: UpdateAsset) {
   consoleBusy.value = true;
   try {
-    // 下载验包在 Rust 侧完成；成功后本进程直接退出、安装器接管，此行之后无返回
+    // 下载验包和自动卸载/安装/重启都交给本机 helper，成功后本进程退出
     await api.updateConsole(a.url, a.sha256, a.name);
-    MessagePlugin.success('更新包已启动，管理端即将退出并更新');
+    MessagePlugin.success('更新包已校验，正在自动卸载、安装并启动新版本');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -80,68 +116,119 @@ function log(s: string) {
   relayLog.value = [...relayLog.value, `${hh}:${mm}:${ss} ${s}`];
 }
 
-/** 控制端联网下载一次并校验 → 分片分发给所有 Agent（Agent 全程被动接收，不主动访问更新源） */
-async function relayAll() {
-  if (!check.value?.agent || !check.value?.updater) { MessagePlugin.warning('请先检查更新，拿到 agent/updater 更新包信息'); return; }
-  const agent = check.value.agent;
-  const updater = check.value.updater;
+function nodePlatform(n: HaNode): 'windows' | 'linux' | null {
+  const os = (n.os || '').toLowerCase();
+  if (os.includes('podman') || os.includes('docker')) return null;
+  if (os.includes('win')) return 'windows';
+  if (os.includes('linux')) return 'linux';
+  return null;
+}
+
+const safeName = (n: string) => n.replace(/[^A-Za-z0-9-_]/g, '-') || 'update.bin';
+
+async function readAll(file: string): Promise<string[]> {
+  const chunks: string[] = [];
+  let offset = 0;
+  for (;;) {
+    const r = await api.updateReadLocal(file, offset, 1 << 20);
+    if (r.base64) chunks.push(r.base64);
+    offset += 1 << 20;
+    if (r.eof) break;
+  }
+  return chunks;
+}
+
+interface PreparedPlatform {
+  agent: UpdateAsset;
+  updater: UpdateAsset;
+  agentChunks: string[];
+  updaterChunks: string[];
+}
+
+/** 按节点平台下载多平台 agent/updater 包，再逐节点分发执行更新 */
+async function updateAgents() {
+  if (agentBusy.value || !check.value) return;
   const latest = check.value.latest;
-  const targets = nodes.value.filter((n) => n.online);
-  if (!targets.length) { MessagePlugin.warning('暂无在线节点'); return; }
-  const safeName = (n: string) => n.replace(/[^A-Za-z0-9-_]/g, '-');
-  relayBusy.value = true;
+  const targets = nodes.value.filter((n) => n.online && needUpdate(n));
+  if (!targets.length) {
+    MessagePlugin.warning('没有需要更新的在线 agent 节点');
+    return;
+  }
+  const agentsMap = check.value.agents || {};
+  const prevTarget = state.selectedIp;
+  agentBusy.value = true;
   relayLog.value = [];
-  updatedNodes.value = new Set();
   try {
-    log('控制端联网下载 agent 更新包并校验 SHA256…');
-    const dlA = await api.updateFetch(agent.url, safeName(agent.name), agent.sha256);
-    log(`控制端下载 agent 包完成（${dlA.size} 字节）`);
-    log('控制端联网下载 updater 更新包并校验 SHA256…');
-    const dlU = await api.updateFetch(updater.url, safeName(updater.name), updater.sha256);
-    log(`控制端下载 updater 包完成（${dlU.size} 字节）`);
-    async function readAll(file: string): Promise<string[]> {
-      const chunks: string[] = [];
-      let offset = 0;
-      for (;;) {
-        const r = await api.updateReadLocal(file, offset, 1 << 20);
-        if (r.base64) chunks.push(r.base64);
-        offset += 1 << 20;
-        if (r.eof) break;
+    const byPlatform = new Map<string, HaNode[]>();
+    for (const n of targets) {
+      const rawOs = (n.os || '').toLowerCase();
+      if (rawOs.includes('podman') || rawOs.includes('docker')) {
+        log(`节点 ${n.ip} 为容器 Agent，请通过重建镜像升级，已跳过`);
+        continue;
       }
-      return chunks;
+      const platform = nodePlatform(n);
+      if (!platform) {
+        log(`节点 ${n.ip} 平台未知（${n.os || '未知'}），已跳过`);
+        continue;
+      }
+      const list = byPlatform.get(platform) || [];
+      list.push(n);
+      byPlatform.set(platform, list);
     }
-    log('读取控制端缓存的更新包分片…');
-    const agentChunks = await readAll(dlA.file);
-    const updaterChunks = await readAll(dlU.file);
-    const selHost = (state.selectedIp || '').split(':')[0];
-    // 当前选中目标对应的节点最后应用，避免其重启影响后续分发
-    const order = [...targets].sort((a, b) => Number(a.ip === selHost) - Number(b.ip === selHost));
-    for (const n of order) {
-      const target = `${n.ip}:${n.agentPort || 18630}`;
-      try {
-        await api.setTarget(target);
-        for (let i = 0; i < agentChunks.length; i++) {
-          await api.updatePush(safeName(agent.name), i, agentChunks.length, agentChunks[i]);
+    if (!byPlatform.size) {
+      MessagePlugin.warning('没有可自动更新的原生平台节点');
+      return;
+    }
+    log(`开始更新 agent，目标版本 ${latest}，涉及 ${byPlatform.size} 个平台`);
+    const prepared = new Map<string, PreparedPlatform>();
+    for (const [platform, list] of byPlatform) {
+      const assets = agentsMap[platform];
+      if (!assets?.agent || !assets?.updater) {
+        log(`缺少 ${platform} 平台的 agent/updater 更新包，跳过 ${list.length} 个节点`);
+        continue;
+      }
+      log(`下载 ${platform} 平台的 agent 与 updater 更新包…`);
+      const fa = await api.updateFetch(assets.agent.url, safeName(assets.agent.name), assets.agent.sha256);
+      const fu = await api.updateFetch(assets.updater.url, safeName(assets.updater.name), assets.updater.sha256);
+      const agentChunks = await readAll(fa.file);
+      const updaterChunks = await readAll(fu.file);
+      prepared.set(platform, { agent: assets.agent, updater: assets.updater, agentChunks, updaterChunks });
+      log(`${platform} 平台更新包就绪（agent ${agentChunks.length} 片，updater ${updaterChunks.length} 片）`);
+    }
+    let okCount = 0;
+    for (const [platform, list] of byPlatform) {
+      const bundle = prepared.get(platform);
+      if (!bundle) continue;
+      for (const n of list) {
+        const target = `${n.ip}:${n.agentPort || 18630}`;
+        try {
+          log(`向节点 ${target} 分发 ${platform} 更新包…`);
+          await api.setTarget(target);
+          for (let i = 0; i < bundle.agentChunks.length; i++) {
+            await api.updatePush(safeName(bundle.agent.name), i, bundle.agentChunks.length, bundle.agentChunks[i]);
+          }
+          const stA = await api.updateStatus();
+          for (let i = 0; i < bundle.updaterChunks.length; i++) {
+            await api.updatePush(safeName(bundle.updater.name), i, bundle.updaterChunks.length, bundle.updaterChunks[i]);
+          }
+          const stU = await api.updateStatus();
+          await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256);
+          log(`节点 ${target} 已移交升级程序（目标版本 ${latest}）`);
+          okCount++;
+        } catch (e) {
+          log(`节点 ${target} 更新失败：${e instanceof Error ? e.message : String(e)}`);
         }
-        const stA = await api.updateStatus();
-        for (let i = 0; i < updaterChunks.length; i++) {
-          await api.updatePush(safeName(updater.name), i, updaterChunks.length, updaterChunks[i]);
-        }
-        const stU = await api.updateStatus();
-        await api.updateApply(stA.file, agent.sha256, latest, stU.file, updater.sha256).catch(() => null);
-        log(`节点 ${target} 已被动接收并移交升级程序（目标 ${latest}），稍后在节点列表确认版本`);
-        updatedNodes.value = new Set([...updatedNodes.value, n.id]);
-      } catch (e) {
-        log(`节点 ${target} 分发失败：${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    if (state.selectedIp) { try { await api.setTarget(state.selectedIp); } catch { /* 选中节点重启中 */ } }
-    log('分发结束：更新由控制端下载校验，各 Agent 被动应用');
-    MessagePlugin.success('分发完成，各节点升级程序接管中');
+    if (prevTarget) {
+      try { await api.setTarget(prevTarget); } catch { /* 选中节点重启中 */ }
+    }
+    if (okCount) MessagePlugin.success(`已向 ${okCount} 个节点分发 agent 更新`);
+    else MessagePlugin.warning('没有节点成功分发更新，请查看日志');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
-    relayBusy.value = false;
+    agentBusy.value = false;
   }
 }
 </script>
@@ -149,61 +236,124 @@ async function relayAll() {
 <template>
   <div class="about-grid">
     <div class="card">
-      <div class="card-title-row">
-        <span class="card-title">管理端（控制台）</span>
-        <t-button size="small" variant="outline" :loading="checking" @click="doCheck">检查更新</t-button>
+      <div class="card-title">检查更新</div>
+      <div class="proxy-row">
+        <t-input
+          v-model="proxy"
+          placeholder="代理加速（可选，如 https://ghproxy.net/ 或 https://ghproxy.net/{url}）"
+          clearable
+          :disabled="checking"
+          @enter="doCheck"
+        />
+        <t-button theme="primary" :loading="checking" @click="doCheck">检查更新</t-button>
       </div>
-      <div v-if="check?.console" class="upd-line">
-        <span>最新 {{ check.latest }}：{{ check.notes || '常规更新' }}</span>
-      </div>
-      <div class="btn-row">
-        <t-button
-          v-if="check?.hasUpdate && check?.console"
-          theme="primary" :loading="consoleBusy"
-          @click="updateConsoleNow(check.console)"
-        >下载并更新管理端</t-button>
-      </div>
-      <p v-if="!isNative" class="muted">浏览器演示模式下更新按钮仅走 mock，不会真下载。</p>
+      <div class="muted">当前控制端版本 v{{ consoleVersion }}；检查更新会读取最新版本清单（支持 GitHub 代理加速）。</div>
+      <div v-if="!isNative" class="muted">当前为浏览器/模拟模式，控制端自更新只能在桌面端执行。</div>
     </div>
 
-    <div class="card">
+    <div v-if="check && hasAnyUpdate" class="card">
       <div class="card-title-row">
-        <span class="card-title">节点 agent</span>
-        <span style="display:flex;gap:8px">
-          <t-button size="small" variant="outline" :loading="checking" @click="doCheck">检查 agent 更新</t-button>
-          <t-button
-            size="small" theme="primary" :loading="relayBusy"
-            :disabled="!check?.hasUpdate || !check?.agent"
-            @click="relayAll"
-          >更新全部节点</t-button>
-        </span>
+        <div class="card-title">发现新版本</div>
+        <div class="upd-version">v{{ check.latest }}</div>
       </div>
-      <p class="muted">控制台下载一次，内网逐节点中转；无外网节点同样可达。当前共 {{ nodes.length }} 节点。</p>
-      <t-table
-        :data="nodes" row-key="id" size="small" style="font-size:12px"
-        :columns="[
-          { title: '节点', colKey: 'ip' },
-          { title: '主机', colKey: 'hostname' },
-          { title: 'agent版本', colKey: 'agentVersion' },
-          { title: '状态', colKey: 'online' },
-        ]"
-      >
-        <template #online="{ row }">{{ row.online ? '在线' : '离线' }}{{ needUpdate(row) ? ' · 待更新' : '' }}{{ updatedNodes.has(row.id) ? ' · 已分发' : '' }}</template>
-      </t-table>
+      <div v-if="check.notes" class="upd-notes">{{ check.notes }}</div>
+
+      <div v-if="consoleNeedsUpdate && check.console" class="update-item">
+        <div class="update-info">
+          <div class="update-name">控制端</div>
+          <div class="muted">当前 v{{ consoleVersion }}，安装包下载后自动卸载旧版、静默安装并启动新版</div>
+        </div>
+        <t-button theme="primary" :loading="consoleBusy" :disabled="agentBusy" @click="updateConsoleNow(check.console)">
+          更新
+        </t-button>
+      </div>
+
+      <div v-if="agentNeedsUpdate" class="update-item">
+        <div class="update-info">
+          <div class="update-name">agent端</div>
+          <div class="muted">按在线节点平台（Windows/Linux）下载对应的多平台 agent 与 updater 更新包并分发更新</div>
+        </div>
+        <t-button theme="primary" :loading="agentBusy" :disabled="consoleBusy" @click="updateAgents">
+          更新
+        </t-button>
+      </div>
+
       <div v-if="relayLog.length" class="relay-log">
-        <div v-for="(l, i) in relayLog" :key="i">{{ l }}</div>
+        <div v-for="(line, i) in relayLog" :key="i">{{ line }}</div>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.about-grid{display:flex;flex-direction:column;gap:12px}
-.card-title{font-size:15px;font-weight:600}
-.card-title-row{display:flex;align-items:center;justify-content:space-between}
-.muted{font-size:13px;color:#4e5969}
-.upd-line{font-size:13px;margin:8px 0;color:#2f54eb}
-.btn-row{display:flex;gap:10px;margin-top:10px}
-.relay-log{margin-top:10px;max-height:220px;overflow:auto;background:#f4f6fb;border-radius:8px;padding:10px 12px;font-size:12px;color:#333;line-height:1.7}
-:deep(.t-table){font-size:12px}
+.about-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.card-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.upd-version {
+  font-size: 13px;
+  color: #2f54eb;
+  font-weight: 600;
+}
+.proxy-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 8px;
+}
+.proxy-row > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.muted {
+  font-size: 13px;
+  color: #4e5969;
+}
+.upd-notes {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  color: #4e5969;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow: auto;
+}
+.update-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid #eef0f5;
+  margin-top: 8px;
+}
+.update-info {
+  min-width: 0;
+}
+.update-name {
+  font-size: 14px;
+  font-weight: 500;
+  margin-bottom: 4px;
+}
+.relay-log {
+  margin-top: 10px;
+  max-height: 220px;
+  overflow: auto;
+  background: #f4f6fb;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: #333;
+  line-height: 1.7;
+}
 </style>

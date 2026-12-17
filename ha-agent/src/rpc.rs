@@ -2365,7 +2365,10 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 Ok(json!({ "lines": lines[start..].to_vec(), "total": total, "page": 1, "pageSize": n, "totalPages": 1 }))
             }
         }
-        "app.update.check" => crate::update::check_update().await,
+        "app.update.check" => {
+            let proxy = params.get("proxy").and_then(|v| v.as_str()).unwrap_or("");
+            crate::update::check_update(proxy).await
+        }
         "app.update.status" => {
             let p = st.update_prog.lock().await.clone();
             let mut v = serde_json::to_value(p).unwrap_or(json!({}));

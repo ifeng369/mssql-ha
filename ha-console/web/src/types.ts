@@ -212,6 +212,12 @@ export interface UpdateAsset {
   sha256: string;
 }
 
+/** 单个平台（windows/linux）的 agent 与 updater 更新包 */
+export interface UpdatePlatformAssets {
+  agent: UpdateAsset | null;
+  updater: UpdateAsset | null;
+}
+
 /** app.update.check 回包 */
 export interface UpdateCheck {
   current: string;
@@ -221,6 +227,7 @@ export interface UpdateCheck {
   agent: UpdateAsset | null;
   updater: UpdateAsset | null;
   console: UpdateAsset | null;
+  agents?: Record<string, UpdatePlatformAssets>;
 }
 
 /** app.update.status 回包 */

@@ -112,8 +112,9 @@ RHEL 系可使用系统自带的 `openssl-libs`/`ca-certificates`。
 | `ha-agent-windows-x64.exe` | Windows 原生 Agent（手动部署/在线更新使用） |
 | `ha-updater.exe` | Windows 更新器，放在 Agent 同目录 |
 | `MssqlHA_Console_<version>_x64-setup.exe` | Windows 控制端安装包 |
+| `ha-agent-linux-x64` / `ha-updater-linux-x64` | Linux 原生 Agent / 更新器裸二进制（在线更新与手动部署使用） |
 | `MssqlHA_Agent_<version>_linux_x64.tar.gz` | Linux Agent 压缩包，内含 `ha-agent` 与 `ha-updater` |
-| `latest.json` | 控制端/Agent 在线更新清单 |
+| `latest.json` | 控制端/Agent 在线更新清单（含 `agent`、`updater`、`console` 与多平台 `agents.windows` / `agents.linux`） |
 | 源码构建产物/容器镜像 | 由 `Dockerfile` 自行构建 |
 
 > Windows 的 `ha-agent-windows-x64.exe` 与 `ha-updater.exe` 仍保留发布，用于 `latest.json` 在线更新和手动部署；全新安装建议直接使用 `MssqlHA_Agent_<version>_x64-setup.exe`。
@@ -503,9 +504,10 @@ Windows 运行 `MssqlHA_Console_<version>_x64-setup.exe`，按向导完成安装
 
 侧边栏 **关于应用**：
 
-- **检查更新**：读取 `latest.json`，比较当前控制端/各在线节点 Agent 版本。
-- **下载并更新控制端**：下载安装包并拉起安装流程。
-- **更新节点 agent**：可将 Agent/updater 更新包分发到在线节点，由节点上的 `ha-updater` 完成 SHA256 校验、二进制替换、重启和失败回滚。
+- 顶部 **检查更新** 卡片：可在“代理加速”输入框填写下载加速前缀（如 `https://ghproxy.net/`）或 `{url}` 模板（如 `https://ghproxy.net/{url}`），再点击“检查更新”。读取 `latest.json`，比较当前控制端/各在线节点 Agent 版本。
+- **发现新版本** 后列出“控制端”和“agent 端”，点击对应 **更新** 按钮：
+  - 控制端：下载安装包并自动校验 SHA256，再由更新 helper 等待旧进程退出、静默卸载旧版、静默安装新版并启动新控制端，无需人工点击安装向导。
+  - agent 端：按节点平台（Windows/Linux）下载 `latest.json` 的 `agents.windows` 或 `agents.linux` 对应 Agent/updater 包，分片推送到需要更新的在线节点，由节点上的 `ha-updater` 完成 SHA256 校验、二进制替换、重启和失败回滚。Linux 更新会设置可执行权限；Windows 服务模式会通过服务控制器重启。
 - 在线更新前提：节点 Agent 同目录存在对应平台的 `ha-updater`；Linux 容器部署建议通过重建镜像升级。
 
 ---

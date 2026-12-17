@@ -22,13 +22,15 @@ struct Args {
     result: String,       // result.json 路径
     updater_new: String,  // 新 updater 文件（可空）
     updater_sha: String,  // 新 updater SHA256（可空）
+    service_name: String, // Windows 服务名：服务方式运行时由 SCM 重启而非直接 spawn
     dry_run: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
         "ha-updater --exe <path> --new <file> --sha <hex> --port <n> --pid <n> \
-         --data-dir <dir> --version <v> --result <json> [--updater-new <file> --updater-sha <hex>] [--dry-run]"
+         --data-dir <dir> --version <v> --result <json> [--updater-new <file> --updater-sha <hex>] \
+         [--service-name <name>] [--dry-run]"
     );
     std::process::exit(2);
 }
@@ -60,6 +62,7 @@ fn parse() -> Args {
         result: get(&a, "--result"),
         updater_new: get(&a, "--updater-new"),
         updater_sha: get(&a, "--updater-sha"),
+        service_name: get(&a, "--service-name"),
         dry_run: a.iter().any(|x| x == "--dry-run"),
     };
     if r.exe.is_empty() || r.new.is_empty() || r.sha.is_empty() || r.port == 0 || r.result.is_empty() {
@@ -193,6 +196,46 @@ fn wait_healthy(port: u16, expect: &str, secs: u64) -> bool {
     health_ok(port, "")
 }
 
+fn set_executable(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    { let _ = path; }
+}
+
+#[cfg(windows)]
+fn start_service(name: &str) -> Result<(), String> {
+    let out = std::process::Command::new("sc.exe").args(["start", name]).output().map_err(|e| format!("sc start failed: {}", e))?;
+    if out.status.success() { Ok(()) } else { Err(format!("sc start failed: {}", String::from_utf8_lossy(&out.stdout).trim())) }
+}
+
+#[cfg(not(windows))]
+fn start_service(_name: &str) -> Result<(), String> { Err("service update is only supported on Windows".into()) }
+
+#[cfg(windows)]
+fn stop_service(name: &str) {
+    let _ = std::process::Command::new("sc.exe").args(["stop", name]).status();
+    std::thread::sleep(Duration::from_secs(2));
+}
+
+#[cfg(not(windows))]
+fn stop_service(_name: &str) {}
+
+fn spawn_agent(exe: &std::path::Path, args: &Args) -> Result<std::process::Child, String> {
+    let workdir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["serve", "--port", &args.port.to_string()]).current_dir(&workdir).env("MSSQLHA_DATA_DIR", &args.data_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x00000008);
+    }
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
 fn main() {
     let args = parse();
     let mut ctx = Ctx { args, steps: Vec::new() };
@@ -255,6 +298,7 @@ fn main() {
         let old = self_exe.with_extension(format!("old-{}", stamp));
         if std::fs::rename(&self_exe, &old).is_ok() {
             if std::fs::copy(&ctx.args.updater_new, &self_exe).is_ok() {
+                set_executable(&self_exe);
                 ctx.step("updater 自替换完成（旧版留 .old）");
             } else if std::fs::rename(&old, &self_exe).is_ok() {
                 ctx.step("updater 自替换失败，已恢复旧版 updater");
@@ -288,7 +332,9 @@ fn main() {
         ctx.finish(false, &m);
         return;
     }
-    if std::fs::copy(&ctx.args.new, &exe).is_err() {
+    let copy_result = std::fs::copy(&ctx.args.new, &exe);
+    if copy_result.is_ok() { set_executable(&exe); }
+    if copy_result.is_err() {
         let _ = std::fs::rename(&old, &exe);
         let m = "写入新版本失败，已恢复旧版本".to_string();
         ctx.step(&m);
@@ -298,69 +344,50 @@ fn main() {
     ctx.step("新版本已就位");
 
     // 5. 拉起 + 健康检查
-    let workdir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.args(["serve", "--port", &ctx.args.port.to_string()])
-        .current_dir(&workdir)
-        .env("MSSQLHA_DATA_DIR", &ctx.args.data_dir);
-    #[cfg(windows)]
-    {
-        // 独立窗口组跑，updater 退出不带走它
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x00000008 /* DETACHED_PROCESS */);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
+    let service_mode = !ctx.args.service_name.is_empty();
+    let mut child: Option<std::process::Child> = None;
+    if service_mode {
+        if let Err(e) = start_service(&ctx.args.service_name) {
             let _ = std::fs::rename(&old, &exe);
-            let m = format!("拉起新版本失败，已恢复旧版本：{}", e);
+            let m = format!("启动系统服务失败，已恢复旧版本：{}", e);
             ctx.step(&m);
             ctx.finish(false, &m);
             return;
         }
-    };
-    ctx.step("新版本已拉起，等待健康检查");
+        ctx.step("新版本系统服务已启动，等待健康检查");
+    } else {
+        match spawn_agent(&exe, &ctx.args) {
+            Ok(c) => { child = Some(c); ctx.step("新版本已拉起，等待健康检查"); }
+            Err(e) => {
+                let _ = std::fs::rename(&old, &exe);
+                let m = format!("拉起新版本失败，已恢复旧版本：{}", e);
+                ctx.step(&m);
+                ctx.finish(false, &m);
+                return;
+            }
+        }
+    }
     if wait_healthy(ctx.args.port, &ctx.args.version, 60) {
         let _ = std::fs::remove_file(&old);
-        // 备份只留最近 3 个
         if let Some(dir) = exe.parent() {
             let mut baks: Vec<_> = std::fs::read_dir(dir)
-                .map(|r| {
-                    r.filter_map(|e| e.ok())
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.extension().and_then(|x| x.to_str()).map(|x| x.starts_with("bak-")).unwrap_or(false)
-                        })
-                        .collect()
-                })
+                .map(|r| r.filter_map(|e| e.ok()).map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|x| x.to_str()).map(|x| x.starts_with("bak-")).unwrap_or(false))
+                    .collect())
                 .unwrap_or_default();
             baks.sort();
             while baks.len() > 3 {
-                if let Some(p) = baks.first().cloned() {
-                    let _ = std::fs::remove_file(&p);
-                    baks.remove(0);
-                } else {
-                    break;
-                }
+                if let Some(p) = baks.first().cloned() { let _ = std::fs::remove_file(&p); baks.remove(0); } else { break; }
             }
         }
         let m = format!("升级成功：{} 已运行", ctx.args.version);
         ctx.step(&m);
         ctx.finish(true, &m);
     } else {
-        let _ = child.kill();
+        if let Some(ref mut c) = child { let _ = c.kill(); }
+        if service_mode { stop_service(&ctx.args.service_name); }
         let _ = std::fs::rename(&old, &exe);
-        // 恢复旧版本并拉起
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args(["serve", "--port", &ctx.args.port.to_string()])
-            .current_dir(&workdir)
-            .env("MSSQLHA_DATA_DIR", &ctx.args.data_dir);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x00000008);
-        }
-        let _ = cmd.spawn();
+        if service_mode { let _ = start_service(&ctx.args.service_name); } else { let _ = spawn_agent(&exe, &ctx.args); }
         let m = "新版本 60s 未通过健康检查，已回滚旧版本并重启".to_string();
         ctx.step(&m);
         ctx.finish(false, &m);

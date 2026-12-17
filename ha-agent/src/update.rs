@@ -50,13 +50,39 @@ fn latest_version_of(v: &Value) -> String {
         .to_string()
 }
 
-async fn fetch_latest() -> Result<Value, String> {
+/// 代理加速：输入前缀（如 `https://ghproxy.net/`）会拼成 `<前缀>/<原URL>`；也支持 `{url}` 模板。
+pub fn proxied_url(url: &str, proxy: &str) -> Result<String, String> {
+    if proxy.is_empty() { return Ok(url.to_string()); }
+    if proxy.len() > 512 || proxy.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("代理加速地址非法：不能包含空白或控制字符".into());
+    }
+    let p = proxy.trim();
+    let p = if p.contains("://") { p.to_string() } else { format!("https://{}", p) };
+    let lower = p.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("代理加速地址仅支持 http/https 或 {url} 模板".into());
+    }
+    if p.contains("{url}") {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("代理模板仅支持 http/https 目标地址".into());
+        }
+        return Ok(p.replace("{url}", url));
+    }
+    let base = p.trim_end_matches('/');
+    if base == "https:" || base == "http:" || base.ends_with("://") {
+        return Err("代理加速地址缺少主机".into());
+    }
+    Ok(format!("{}/{}", base, url))
+}
+
+async fn fetch_latest(proxy: &str) -> Result<Value, String> {
+    let url = proxied_url(LATEST_URL, proxy)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
-        .get(LATEST_URL)
+        .get(&url)
         .header("User-Agent", "MssqlHA-agent")
         .header("Cache-Control", "no-cache")
         .send()
@@ -88,14 +114,23 @@ fn normalize_asset(v: Option<&Value>) -> Value {
     a
 }
 
-/// app.update.check：返回 {current, latest, hasUpdate, notes, agent, updater, console}
-pub async fn check_update() -> Result<Value, String> {
-    let v = fetch_latest().await?;
-    let latest = latest_version_of(&v);
+fn proxy_asset(v: Option<&Value>, proxy: &str) -> Result<Value, String> {
+    let mut a = normalize_asset(v);
+    if proxy.trim().is_empty() || a.is_null() { return Ok(a); }
+    if let Some(url) = a.get("url").and_then(|x| x.as_str()) {
+        let rewritten = proxied_url(url, proxy)?;
+        if let Some(obj) = a.as_object_mut() {
+            obj.insert("url".into(), Value::String(rewritten));
+        }
+    }
+    Ok(a)
+}
+
+fn build_check_manifest(v: &Value, current: &str, proxy: &str) -> Result<Value, String> {
+    let latest = latest_version_of(v);
     if latest.is_empty() {
         return Err("更新清单缺少版本号".into());
     }
-    let current = env!("CARGO_PKG_VERSION");
     let notes = v
         .get("notes")
         .or_else(|| v.get("body"))
@@ -105,15 +140,44 @@ pub async fn check_update() -> Result<Value, String> {
         .chars()
         .take(2000)
         .collect::<String>();
+    let mut agent = proxy_asset(v.get("agent"), proxy)?;
+    let mut updater = proxy_asset(v.get("updater"), proxy)?;
+    let console = proxy_asset(v.get("console"), proxy)?;
+    let mut agents = serde_json::Map::new();
+    if let Some(map) = v.get("agents").and_then(|x| x.as_object()) {
+        for platform in ["windows", "linux"] {
+            let Some(entry) = map.get(platform) else { continue; };
+            let pa = proxy_asset(entry.get("agent"), proxy)?;
+            let pu = proxy_asset(entry.get("updater"), proxy)?;
+            agents.insert(platform.into(), json!({ "agent": pa, "updater": pu }));
+        }
+    }
+    // 兼容仅有顶层 agent/updater 的旧清单（Windows）
+    if agents.is_empty() && !agent.is_null() {
+        agents.insert("windows".into(), json!({ "agent": agent, "updater": updater }));
+    }
+    if agent.is_null() {
+        if let Some(win) = agents.get("windows") {
+            agent = win.get("agent").cloned().unwrap_or(Value::Null);
+            updater = win.get("updater").cloned().unwrap_or(Value::Null);
+        }
+    }
     Ok(json!({
         "current": current,
         "latest": latest,
         "hasUpdate": compare_versions(&latest, current) == Ordering::Greater,
         "notes": notes,
-        "agent": normalize_asset(v.get("agent")),
-        "updater": normalize_asset(v.get("updater")),
-        "console": normalize_asset(v.get("console")),
+        "agent": agent,
+        "updater": updater,
+        "console": console,
+        "agents": Value::Object(agents),
     }))
+}
+
+/// app.update.check：返回 {current, latest, hasUpdate, notes, agent, updater, console, agents}
+pub async fn check_update(proxy: &str) -> Result<Value, String> {
+    let v = fetch_latest(proxy).await?;
+    build_check_manifest(&v, env!("CARGO_PKG_VERSION"), proxy)
 }
 
 fn update_dir(st: &Arc<AppState>) -> std::path::PathBuf {
@@ -272,6 +336,11 @@ pub async fn apply_pkg(
         args.push("--updater-sha".into());
         args.push(updater_sha.trim().to_string());
     }
+    #[cfg(windows)]
+    if crate::winservice::running_as_service() {
+        args.push("--service-name".into());
+        args.push("MssqlHAAgent".into());
+    }
     crate::sys::spawn_detached(&updater, &args)?;
     // 给 updater 一点时间完成 detached，再退出（避免父子进程树连带）
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -293,5 +362,39 @@ mod tests {
         assert_eq!(asset["name"], "custom.exe");
         assert_eq!(asset["size"], 12);
         assert!(normalize_asset(None).is_null());
+    }
+
+    #[test]
+    fn builds_multi_platform_proxied_manifest() {
+        let raw = json!({
+            "version": "0.2.0",
+            "agent": {"file": "ha-agent-windows-x64.exe", "url": "https://github.com/x/agent.exe", "sha256": "a"},
+            "updater": {"file": "ha-updater.exe", "url": "https://github.com/x/updater.exe", "sha256": "u"},
+            "console": {"file": "setup.exe", "url": "https://github.com/x/setup.exe", "sha256": "c"},
+            "agents": {
+                "windows": {
+                    "agent": {"name": "ha-agent-windows-x64.exe", "url": "https://github.com/x/agent.exe", "size": 10, "sha256": "a"},
+                    "updater": {"name": "ha-updater.exe", "url": "https://github.com/x/updater.exe", "size": 11, "sha256": "u"}
+                },
+                "linux": {
+                    "agent": {"name": "ha-agent-linux-x64", "url": "https://github.com/x/agent-linux", "size": 12, "sha256": "l"},
+                    "updater": {"name": "ha-updater-linux-x64", "url": "https://github.com/x/updater-linux", "size": 13, "sha256": "lu"}
+                }
+            }
+        });
+        let m = build_check_manifest(&raw, "0.1.9", "https://ghproxy.net/").unwrap();
+        assert_eq!(m["hasUpdate"], true);
+        assert_eq!(m["agent"]["url"], "https://ghproxy.net/https://github.com/x/agent.exe");
+        assert_eq!(m["console"]["url"], "https://ghproxy.net/https://github.com/x/setup.exe");
+        assert_eq!(m["agents"]["linux"]["agent"]["name"], "ha-agent-linux-x64");
+        assert_eq!(m["agents"]["linux"]["updater"]["url"], "https://ghproxy.net/https://github.com/x/updater-linux");
+        let legacy = json!({"version": "0.2.0", "agent": {"url": "https://g/a"}, "updater": {"url": "https://g/u"}});
+        let m2 = build_check_manifest(&legacy, "0.1.9", "").unwrap();
+        assert!(m2["agents"]["windows"]["agent"]["name"].is_null());
+        assert_eq!(m2["agents"]["windows"]["agent"]["url"], "https://g/a");
+        assert!(m2["agents"].get("linux").is_none());
+        assert_eq!(proxied_url("https://g/x", "https://p/{url}").unwrap(), "https://p/https://g/x");
+        assert!(proxied_url("https://g/x", "ftp://bad").is_err());
+        assert!(proxied_url("https://g/x", "https://p/ ").is_err());
     }
 }

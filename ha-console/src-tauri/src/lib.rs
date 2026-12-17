@@ -185,6 +185,108 @@ fn update_read_local(file: String, offset: u64, len: u64) -> Result<Value, Strin
 }
 
 /// 管理端自更新：下载更新包 → 验 SHA → 脱离本进程拉起安装器 → 直接退出。
+/// 控制端自更新 helper：旧进程退出后静默卸载旧版、静默安装新版并启动。
+pub fn run_console_update_helper(args: &[String]) -> i32 {
+    let get = |key: &str| -> String {
+        args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned().unwrap_or_default()
+    };
+    let log_path = std::path::PathBuf::from(get("--log"));
+    let log = |msg: &str| {
+        if let Some(p) = log_path.parent() { let _ = std::fs::create_dir_all(p); }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "{} {}", chrono_now(), msg);
+        }
+    };
+    let wait_exit = |pid: u32, secs: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while sys::pid_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    };
+    let run_wait = |exe: &std::path::Path, a: &[&str], secs: u64| -> Result<i32, String> {
+        let mut child = std::process::Command::new(exe)
+            .args(a)
+            .spawn()
+            .map_err(|e| format!("启动 {} 失败：{e}", exe.display()))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return Ok(st.code().unwrap_or(-1)),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    return Err(format!("{} 执行超时", exe.display()));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                Err(e) => return Err(format!("等待 {} 失败：{e}", exe.display())),
+            }
+        }
+    };
+
+    let old_pid: u32 = get("--pid").parse().unwrap_or(0);
+    let installer = std::path::PathBuf::from(get("--installer"));
+    let mut launch = std::path::PathBuf::from(get("--launch"));
+    log(&format!("helper 启动：等待旧进程 {old_pid} 退出，安装包 {}", installer.display()));
+    if old_pid != 0 {
+        wait_exit(old_pid, 30);
+        if sys::pid_alive(old_pid) {
+            log("旧进程未能在 30 秒内退出，中止更新");
+            return 1;
+        }
+    }
+    let install_dir = launch.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let uninstaller = install_dir.join("uninstall.exe");
+    if uninstaller.is_file() {
+        log("静默卸载旧控制端");
+        match run_wait(&uninstaller, &["/S"], 60) {
+            Ok(code) => log(&format!("卸载程序退出码 {code}")),
+            Err(e) => log(&format!("卸载警告：{e}")),
+        }
+        // NSIS 卸载器可能自复制到临时目录后父进程先退出，等待旧程序与卸载器文件被移除
+        let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < wait_until && (launch.exists() || uninstaller.exists()) {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    } else {
+        log("未找到旧卸载程序，跳过卸载");
+    }
+    let installer_for_log = installer.display().to_string();
+    log(&format!("静默安装新控制端：{installer_for_log}"));
+    match run_wait(&installer, &["/S"], 180) {
+        Ok(code) => log(&format!("安装程序退出码 {code}")),
+        Err(e) => {
+            log(&format!("安装失败：{e}"));
+            return 1;
+        }
+    }
+    if !launch.is_file() {
+        if let Some(local) = dirs_local_appdata() {
+            let canonical = local.join("MssqlHA_Console").join("mssqlha-console.exe");
+            if canonical.is_file() { launch = canonical; }
+        }
+    }
+    if !launch.is_file() {
+        log(&format!("安装后未找到控制端程序：{}", launch.display()));
+        return 1;
+    }
+    log(&format!("启动新控制端：{}", launch.display()));
+    match sys::spawn_detached(&launch, &[]) {
+        Ok(()) => { log("更新完成"); 0 }
+        Err(e) => { log(&format!("启动失败：{e}")); 1 }
+    }
+}
+
+fn chrono_now() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:03}", d.as_secs(), d.subsec_millis())
+}
+
+fn dirs_local_appdata() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+}
+
 /// 不用 PS 等待脚本：安装器是独立进程，本进程退出后它才接管，不存在“自己替换自己”的竞态，也不怕 AV/执行策略拦截。
 /// 发布资产建议用安装器（.exe）；若资产本身就是绿色版主程序，拉起后即以新版本运行。
 #[tauri::command]
@@ -230,7 +332,23 @@ async fn update_console(url: String, sha256: String, name: String) -> Result<Str
             return Err("控制台更新包 SHA256 校验失败".into());
         }
     }
-    // 安装器脱离本进程拉起后直接退出，由安装器接管后续；本函数成功时不再返回。
+    // 安装器不能直接拉起（会弹人工安装向导）：复制当前程序为临时 helper，由它等旧进程退出后静默卸载/安装/启动。
+    #[cfg(windows)]
+    {
+        let current = std::env::current_exe().map_err(|e| format!("定位当前控制端失败：{e}"))?;
+        let helper = dir.join("mssqlha-console-update-helper.exe");
+        let _ = std::fs::remove_file(&helper);
+        std::fs::copy(&current, &helper).map_err(|e| format!("创建更新 helper 失败：{e}"))?;
+        let args: Vec<String> = vec![
+            "--console-update-helper".into(),
+            "--pid".into(), std::process::id().to_string(),
+            "--installer".into(), target.to_string_lossy().to_string(),
+            "--launch".into(), current.to_string_lossy().to_string(),
+            "--log".into(), dir.join("helper.log").to_string_lossy().to_string(),
+        ];
+        sys::spawn_detached(&helper, &args)?;
+    }
+    #[cfg(not(windows))]
     sys::spawn_detached(&target, &[])?;
     std::process::exit(0);
 }

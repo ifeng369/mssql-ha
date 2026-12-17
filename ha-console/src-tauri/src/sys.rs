@@ -68,6 +68,19 @@ mod imp {
         if !v.is_empty() { v } else { legacy_ipv4s() }
     }
 
+    pub fn pid_alive(pid: u32) -> bool {
+        if pid == 0 { return false; }
+        use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) {
+                let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(h);
+                alive
+            } else { false }
+        }
+    }
+
     pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
         let mut c = std::process::Command::new(exe);
         c.args(args);
@@ -137,6 +150,14 @@ mod imp {
         if !v.is_empty() { v } else { legacy_ipv4s() }
     }
 
+    pub fn pid_alive(pid: u32) -> bool {
+        if pid == 0 { return false; }
+        unsafe {
+            if libc::kill(pid as i32, 0) == 0 { return true; }
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+
     pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
         std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| format!("拉起失败：{}", e))
     }
@@ -146,6 +167,7 @@ mod imp {
 mod imp {
     use std::net::Ipv4Addr;
     pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> { Vec::new() }
+    pub fn pid_alive(_pid: u32) -> bool { false }
     pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
         std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
     }

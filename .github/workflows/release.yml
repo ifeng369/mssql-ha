@@ -15,6 +15,7 @@ env:
 jobs:
   release:
     runs-on: windows-latest
+    needs: agent-linux
     defaults:
       run:
         shell: pwsh
@@ -31,6 +32,11 @@ jobs:
 
       - name: Sync versions from tag
         run: node .github/scripts/sync-version.mjs "${{ github.ref_name }}"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-linux
+          path: linux-dist
 
       # 1) agent + updater（release）
       - name: Build agent + updater
@@ -85,6 +91,11 @@ jobs:
           $aHash = (Get-FileHash $agent -Algorithm SHA256).Hash.ToLower()
           $uHash = (Get-FileHash $updater -Algorithm SHA256).Hash.ToLower()
           $cHash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          $lagent = "linux-dist/ha-agent-linux-x64"
+          $lupdater = "linux-dist/ha-updater-linux-x64"
+          if (-not (Test-Path $lagent) -or -not (Test-Path $lupdater)) { throw "Linux agent artifacts not found" }
+          $laHash = (Get-FileHash $lagent -Algorithm SHA256).Hash.ToLower()
+          $luHash = (Get-FileHash $lupdater -Algorithm SHA256).Hash.ToLower()
           $setupName = [IO.Path]::GetFileName($setup.FullName)
           $base = "https://github.com/ifeng369/mssql-ha/releases/download/${{ github.ref_name }}"
           $latest = [ordered]@{
@@ -93,10 +104,21 @@ jobs:
             agent = [ordered]@{ name = "ha-agent-windows-x64.exe"; file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; size = (Get-Item $agent).Length; sha256 = $aHash }
             updater = [ordered]@{ name = "ha-updater.exe"; file = "ha-updater.exe"; url = "$base/ha-updater.exe"; size = (Get-Item $updater).Length; sha256 = $uHash }
             console = [ordered]@{ name = $setupName; file = $setupName; url = "$base/$setupName"; size = $setup.Length; sha256 = $cHash }
+            agents = [ordered]@{
+              windows = [ordered]@{
+                agent = [ordered]@{ name = "ha-agent-windows-x64.exe"; file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; size = (Get-Item $agent).Length; sha256 = $aHash }
+                updater = [ordered]@{ name = "ha-updater.exe"; file = "ha-updater.exe"; url = "$base/ha-updater.exe"; size = (Get-Item $updater).Length; sha256 = $uHash }
+              }
+              linux = [ordered]@{
+                agent = [ordered]@{ name = "ha-agent-linux-x64"; file = "ha-agent-linux-x64"; url = "$base/ha-agent-linux-x64"; size = (Get-Item $lagent).Length; sha256 = $laHash }
+                updater = [ordered]@{ name = "ha-updater-linux-x64"; file = "ha-updater-linux-x64"; url = "$base/ha-updater-linux-x64"; size = (Get-Item $lupdater).Length; sha256 = $luHash }
+              }
+            }
           }
-          $latest | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 latest.json
+          $latest | ConvertTo-Json -Depth 8 | Out-File -Encoding utf8 latest.json
           Copy-Item $agent "ha-agent-windows-x64.exe"
           Copy-Item $updater "ha-updater.exe"
+          Copy-Item "linux-dist/*" .
           Get-Content latest.json
 
       # 4) 发布 Release（含 latest.json，给 agent latest/download 直链用）
@@ -106,6 +128,9 @@ jobs:
             MssqlHA_Agent_*_x64-setup.exe
             ha-agent-windows-x64.exe
             ha-updater.exe
+            ha-agent-linux-x64
+            ha-updater-linux-x64
+            MssqlHA_Agent_*_linux_x64.tar.gz
             ha-console/src-tauri/target/release/bundle/nsis/*-setup.exe
             latest.json
 
@@ -134,27 +159,17 @@ jobs:
           ver="${{ github.ref_name }}"
           ver="${ver#v}"
           pkg="MssqlHA_Agent_${ver}_linux_x64"
-          mkdir -p "${pkg}"
+          mkdir -p "${pkg}" dist-linux
           cp ha-agent/target/release/ha-agent "${pkg}/ha-agent"
           cp ha-agent/target/release/ha-updater "${pkg}/ha-updater"
           chmod +x "${pkg}/ha-agent" "${pkg}/ha-updater"
-          tar -czf "${pkg}.tar.gz" "${pkg}"
-          ls -l "${pkg}.tar.gz"
+          tar -czf "dist-linux/${pkg}.tar.gz" "${pkg}"
+          cp ha-agent/target/release/ha-agent dist-linux/ha-agent-linux-x64
+          cp ha-agent/target/release/ha-updater dist-linux/ha-updater-linux-x64
+          chmod +x dist-linux/ha-agent-linux-x64 dist-linux/ha-updater-linux-x64
+          ls -l dist-linux
 
       - uses: actions/upload-artifact@v4
         with:
           name: agent-linux
-          path: MssqlHA_Agent_*_linux_x64.tar.gz
-
-  publish-linux:
-    needs: [release, agent-linux]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: agent-linux
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            MssqlHA_Agent_*_linux_x64.tar.gz
+          path: dist-linux/*

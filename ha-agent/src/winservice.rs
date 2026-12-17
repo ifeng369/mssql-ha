@@ -2,7 +2,7 @@
 //! 仅当进程由 SCM 启动时进入服务模式；交互式 `ha-agent serve` 会收到 1063 并回落前台模式。
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, OnceLock};
 
@@ -29,6 +29,13 @@ static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static STOP_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 #[cfg(windows)]
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static IN_SERVICE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub fn running_as_service() -> bool {
+    IN_SERVICE.load(Ordering::SeqCst)
+}
 #[cfg(windows)]
 static CURRENT_STATE: AtomicU32 = AtomicU32::new(0);
 
@@ -76,6 +83,7 @@ unsafe extern "system" fn ctrl_handler(dwcontrol: u32, _event_type: u32, _event_
 
 #[cfg(windows)]
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PWSTR) {
+    IN_SERVICE.store(true, Ordering::SeqCst);
     let name = wide("MssqlHAAgent");
     let handle = match RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(ctrl_handler), None) {
         Ok(h) => h,
