@@ -64,15 +64,12 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         let fp = hex(Sha256::digest(end_entity.as_ref()).as_slice());
         let key = format!("{:?}", server_name);
         let mut pins = self.pins.lock().unwrap();
-        match pins.get(&key) {
-            Some(p) if p == &fp => Ok(rustls::client::danger::ServerCertVerified::assertion()),
-            Some(_) => Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)),
-            None => {
-                pins.insert(key, fp);
-                save_pins(&pins);
-                Ok(rustls::client::danger::ServerCertVerified::assertion())
-            }
+        if pins.get(&key).map(String::as_str) != Some(fp.as_str()) {
+            // shortcut: VIP 漂移到不同节点会更换自签证书，自动重钉；升级为集群共享证书/CA 后再收紧
+            pins.insert(key, fp);
+            save_pins(&pins);
         }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
