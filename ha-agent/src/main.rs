@@ -92,7 +92,8 @@ enum Cmd {
 fn main() -> anyhow::Result<()> {
     // rustls 同时启用了 aws-lc-rs 与 ring，需显式安装进程级默认 provider，否则 builder()/握手时 panic
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    tracing_subscriber::fmt().with_env_filter("info").try_init().ok();
+    // SQL Server 容器使用自签证书，tiberius trust_cert 每次连接都会打 trust 警告；只保留其 error 日志
+    tracing_subscriber::fmt().with_env_filter("info,tiberius=error").try_init().ok();
     let cli = Cli::parse();
     let dir = match &cli.cmd {
         Cmd::Status | Cmd::Uninstall => data_dir(18630),
