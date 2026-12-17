@@ -85,13 +85,14 @@ jobs:
           $aHash = (Get-FileHash $agent -Algorithm SHA256).Hash.ToLower()
           $uHash = (Get-FileHash $updater -Algorithm SHA256).Hash.ToLower()
           $cHash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          $setupName = [IO.Path]::GetFileName($setup.FullName)
           $base = "https://github.com/ifeng369/mssql-ha/releases/download/${{ github.ref_name }}"
           $latest = [ordered]@{
             version = $ver
             notes = "MssqlHA ${{ github.ref_name }}"
-            agent = [ordered]@{ file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; sha256 = $aHash }
-            updater = [ordered]@{ file = "ha-updater.exe"; url = "$base/ha-updater.exe"; sha256 = $uHash }
-            console = [ordered]@{ file = [IO.Path]::GetFileName($setup.FullName); url = "$base/$([IO.Path]::GetFileName($setup.FullName))"; sha256 = $cHash }
+            agent = [ordered]@{ name = "ha-agent-windows-x64.exe"; file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; size = (Get-Item $agent).Length; sha256 = $aHash }
+            updater = [ordered]@{ name = "ha-updater.exe"; file = "ha-updater.exe"; url = "$base/ha-updater.exe"; size = (Get-Item $updater).Length; sha256 = $uHash }
+            console = [ordered]@{ name = $setupName; file = $setupName; url = "$base/$setupName"; size = $setup.Length; sha256 = $cHash }
           }
           $latest | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 latest.json
           Copy-Item $agent "ha-agent-windows-x64.exe"

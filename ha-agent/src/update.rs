@@ -70,6 +70,24 @@ async fn fetch_latest() -> Result<Value, String> {
     serde_json::from_str(&body).map_err(|e| format!("更新清单格式错误：{}", e))
 }
 
+/// 兼容旧版 latest.json 的 `file` 字段：补齐前端/RPC 需要的 `name` 与 `size`。
+fn normalize_asset(v: Option<&Value>) -> Value {
+    let Some(asset) = v else { return Value::Null; };
+    let mut a = asset.clone();
+    if let Some(obj) = a.as_object_mut() {
+        let has_name = obj.get("name").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if !has_name {
+            if let Some(file) = obj.get("file").and_then(|x| x.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                obj.insert("name".into(), Value::String(file.to_string()));
+            }
+        }
+        if !obj.get("size").map(|x| x.is_number()).unwrap_or(false) {
+            obj.insert("size".into(), json!(0));
+        }
+    }
+    a
+}
+
 /// app.update.check：返回 {current, latest, hasUpdate, notes, agent, updater, console}
 pub async fn check_update() -> Result<Value, String> {
     let v = fetch_latest().await?;
@@ -92,9 +110,9 @@ pub async fn check_update() -> Result<Value, String> {
         "latest": latest,
         "hasUpdate": compare_versions(&latest, current) == Ordering::Greater,
         "notes": notes,
-        "agent": v.get("agent").cloned().unwrap_or(Value::Null),
-        "updater": v.get("updater").cloned().unwrap_or(Value::Null),
-        "console": v.get("console").cloned().unwrap_or(Value::Null),
+        "agent": normalize_asset(v.get("agent")),
+        "updater": normalize_asset(v.get("updater")),
+        "console": normalize_asset(v.get("console")),
     }))
 }
 
@@ -258,4 +276,22 @@ pub async fn apply_pkg(
     // 给 updater 一点时间完成 detached，再退出（避免父子进程树连带）
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_legacy_file_asset_name() {
+        let legacy = json!({"file": "MssqlHA_Console_0.1.8_x64-setup.exe", "url": "u", "sha256": "s"});
+        let asset = normalize_asset(Some(&legacy));
+        assert_eq!(asset["name"], "MssqlHA_Console_0.1.8_x64-setup.exe");
+        assert_eq!(asset["size"], 0);
+        let modern = json!({"name": "custom.exe", "file": "file.exe", "size": 12, "url": "u", "sha256": "s"});
+        let asset = normalize_asset(Some(&modern));
+        assert_eq!(asset["name"], "custom.exe");
+        assert_eq!(asset["size"], 12);
+        assert!(normalize_asset(None).is_null());
+    }
 }

@@ -206,6 +206,7 @@ export interface LogLine {
 /** 自更新：latest.json 里的单个包 */
 export interface UpdateAsset {
   name: string;
+  file?: string;
   url: string;
   size: number;
   sha256: string;

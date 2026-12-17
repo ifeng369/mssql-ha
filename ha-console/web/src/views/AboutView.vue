@@ -36,10 +36,21 @@ function needUpdate(n: HaNode): boolean {
   return verCmp(check.value.latest, n.agentVersion || '0.0.0') > 0;
 }
 
+function normalizeAsset(a: UpdateAsset | null | undefined): UpdateAsset | null {
+  if (!a) return null;
+  return { ...a, name: a.name || a.file || '', size: a.size ?? 0 };
+}
+
 async function doCheck() {
   checking.value = true;
   try {
-    check.value = await api.updateCheck();
+    const r = await api.updateCheck();
+    check.value = {
+      ...r,
+      agent: normalizeAsset(r.agent),
+      updater: normalizeAsset(r.updater),
+      console: normalizeAsset(r.console),
+    };
     if (!check.value.hasUpdate) MessagePlugin.success('已是最新版本');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
