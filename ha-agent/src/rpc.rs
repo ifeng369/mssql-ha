@@ -1303,6 +1303,26 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             v["factory"] = json!(is_factory(&load_meta(st)));
             Ok(v)
         }
+        "cluster.discovery" => {
+            let kind = params.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let meta = load_meta(st);
+            match kind {
+                "join" => {
+                    if !is_factory(&meta) { return Err("节点已加入集群，不作为待加入节点".into()); }
+                }
+                "cluster" => {
+                    if is_factory(&meta) { return Err("节点尚未加入集群".into()); }
+                }
+                "joinable" => {
+                    let cid = params.get("clusterId").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if cid.is_empty() || meta.cluster_id.is_empty() || meta.cluster_id != cid || is_factory(&meta) {
+                        return Err("集群 ID 不匹配".into());
+                    }
+                }
+                _ => return Err("未知发现类型".into()),
+            }
+            Ok(crate::discover::discovery_summary(st, kind == "joinable").await)
+        }
         "cluster.discover" => Ok(json!(st.cluster.read().await.nodes.clone())),
         "cluster.syncNodes" => {
             // 控制台把合并后的全量节点表推给每台 agent，保证成员表互通（自动选主需要）

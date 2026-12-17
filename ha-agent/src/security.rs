@@ -27,6 +27,7 @@ pub fn is_public_method(m: &str) -> bool {
         "app.info"
             | "cluster.probe"
             | "cluster.discover"
+            | "cluster.discovery"
             | "cluster.scanLan"
             | "cluster.scanJoinable"
             | "cluster.auth"

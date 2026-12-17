@@ -1,6 +1,7 @@
 mod accounts;
 mod backup;
 mod discover;
+mod docker_api;
 mod model;
 mod net;
 mod maintenance;
@@ -41,27 +42,22 @@ pub(crate) fn acquire_single_instance_lock() -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        use std::io::Write;
+        use std::os::fd::AsRawFd;
         let dir = std::path::PathBuf::from("/var/lib/mssql-ha");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建锁目录失败：{}", e))?;
         let lock = dir.join("agent.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(());
-                }
-                Err(_) => {
-                    let pid = std::fs::read_to_string(&lock).unwrap_or_default().trim().to_string();
-                    let alive = !pid.is_empty() && std::path::Path::new(&format!("/proc/{}", pid)).exists();
-                    if alive {
-                        return Err("检测到本机已有 agent 正在运行，禁止重复启动".into());
-                    }
-                    let _ = std::fs::remove_file(&lock);
-                }
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&lock)
+            .map_err(|e| format!("打开锁文件失败：{}", e))?;
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err("检测到本机已有 agent 正在运行，禁止重复启动".into());
             }
+            return Err(format!("获取 agent 单实例锁失败：{}", err));
         }
-        Err("获取 agent 单实例锁失败".into())
+        std::mem::forget(f);
+        Ok(())
     }
 }
 

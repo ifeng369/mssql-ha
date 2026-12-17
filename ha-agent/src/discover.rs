@@ -99,6 +99,84 @@ pub async fn spawn_mdns(st: Arc<AppState>) {
     }
 }
 
+/// 发现摘要（UDP 应答与 HTTPS `cluster.discovery` 共用；调用方负责 factory/集群权限校验）。
+pub async fn discovery_summary(st: &Arc<AppState>, joinable: bool) -> serde_json::Value {
+    let c = st.cluster.read().await.clone();
+    let meta = load_meta(st);
+    let cid_now = meta.cluster_id.clone();
+    let fp = st.pairing.lock().await.node_fp().to_string();
+    let mut local_instances: Vec<serde_json::Value> = c.nodes.iter()
+        .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
+        .map(|n| {
+            let port = n.mssql.iter().find(|m| m.ok).or_else(|| n.mssql.first()).map(|m| m.port).unwrap_or(0);
+            json!({
+                "id": n.id,
+                "instanceKey": n.instance_key,
+                "dbPort": port,
+                "role": n.role,
+                "isLeader": n.is_leader,
+                "joined": true,
+                "kind": "",
+                "name": n.hostname,
+            })
+        }).collect();
+    if joinable {
+        // 当前集群设备上尚未加入的实例：其他集群占用的实例不暴露
+        let joined_ports: std::collections::HashSet<u16> = c.nodes.iter()
+            .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
+            .flat_map(|n| n.mssql.iter().map(|m| m.port))
+            .collect();
+        let joined_keys: std::collections::HashSet<String> = c.nodes.iter()
+            .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
+            .map(|n| n.instance_key.clone()).filter(|k| !k.is_empty()).collect();
+        for inst in crate::mssql::list_db_instances().await {
+            if !inst.running || inst.host_port == 0 || joined_ports.contains(&inst.host_port) { continue; }
+            let ikey = crate::registry::instance_key(&inst.kind, &inst.name, inst.host_port);
+            if joined_keys.contains(&ikey) { continue; }
+            let mut owner_cid = String::new();
+            let mut owner_name = String::new();
+            if let Some(own) = crate::registry::get(&ikey) {
+                if !own.cluster_id.is_empty() && own.cluster_id != cid_now { continue; }
+                owner_cid = own.cluster_id;
+                owner_name = own.cluster_name;
+            }
+            local_instances.push(json!({
+                "id": inst.id,
+                "kind": inst.kind,
+                "name": inst.name,
+                "runtime": inst.runtime,
+                "instanceKey": ikey,
+                "dbPort": inst.host_port,
+                "containerPort": inst.container_port,
+                "version": inst.version,
+                "joined": false,
+                "role": "secondary",
+                "isLeader": false,
+                "ownerClusterId": owner_cid,
+                "ownerClusterName": owner_name,
+            }));
+        }
+    }
+    json!({
+        "ip": local_ip(),
+        "port": st.port,
+        "agentPort": st.port,
+        "deviceId": st.device_id,
+        "identity": "node",
+        "fp": fp,
+        "clusterId": c.cluster_id,
+        "clusterName": c.cluster_name,
+        "vip": c.vip_rw,
+        "vipRo": c.vip_ro,
+        "hasPassword": !meta.password_hash.is_empty(),
+        "phase": c.phase,
+        "nodeCount": c.nodes.len(),
+        "instances": local_instances,
+        "factory": is_factory(&meta),
+        "agentVersion": env!("CARGO_PKG_VERSION"),
+    })
+}
+
 /// 起 UDP :18631 常驻应答；同机多开时第二个实例 bind 失败只记日志（广播由首个实例应答即可）。
 pub async fn spawn_responder(st: Arc<AppState>) {
     let sock = match tokio::net::UdpSocket::bind(format!("0.0.0.0:{}", DISCOVER_PORT)).await {
@@ -134,80 +212,7 @@ pub async fn spawn_responder(st: Arc<AppState>) {
         } else if is_cluster_scan && is_factory(&meta) {
             continue;
         }
-        let c = st.cluster.read().await.clone();
-        let cid_now = load_meta(&st).cluster_id;
-        let fp = st.pairing.lock().await.node_fp().to_string();
-        let mut local_instances: Vec<serde_json::Value> = c.nodes.iter()
-            .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
-            .map(|n| {
-                let port = n.mssql.iter().find(|m| m.ok).or_else(|| n.mssql.first()).map(|m| m.port).unwrap_or(0);
-                json!({
-                    "id": n.id,
-                    "instanceKey": n.instance_key,
-                    "dbPort": port,
-                    "role": n.role,
-                    "isLeader": n.is_leader,
-                    "joined": true,
-                    "kind": "",
-                    "name": n.hostname,
-                })
-            }).collect();
-        if is_joinable {
-            // 当前集群设备上尚未加入的实例：其他集群占用的实例不暴露；factory 设备未入集群不上报
-            let joined_ports: std::collections::HashSet<u16> = c.nodes.iter()
-                .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
-                .flat_map(|n| n.mssql.iter().map(|m| m.port))
-                .collect();
-            let joined_keys: std::collections::HashSet<String> = c.nodes.iter()
-                .filter(|n| n.ip == local_ip() && (n.agent_port == 0 || n.agent_port == st.port))
-                .map(|n| n.instance_key.clone()).filter(|k| !k.is_empty()).collect();
-            for inst in crate::mssql::list_db_instances().await {
-                if !inst.running || inst.host_port == 0 || joined_ports.contains(&inst.host_port) { continue; }
-                let ikey = crate::registry::instance_key(&inst.kind, &inst.name, inst.host_port);
-                if joined_keys.contains(&ikey) { continue; }
-                let mut owner_cid = String::new();
-                let mut owner_name = String::new();
-                if let Some(own) = crate::registry::get(&ikey) {
-                    if !own.cluster_id.is_empty() && own.cluster_id != cid_now { continue; }
-                    owner_cid = own.cluster_id;
-                    owner_name = own.cluster_name;
-                }
-                local_instances.push(json!({
-                    "id": inst.id,
-                    "kind": inst.kind,
-                    "name": inst.name,
-                    "runtime": inst.runtime,
-                    "instanceKey": ikey,
-                    "dbPort": inst.host_port,
-                    "containerPort": inst.container_port,
-                    "version": inst.version,
-                    "joined": false,
-                    "role": "secondary",
-                    "isLeader": false,
-                    "ownerClusterId": owner_cid,
-                    "ownerClusterName": owner_name,
-                }));
-            }
-        }
-        // 发现协议加密：摘要字段不再明文出现在 UDP 包里（密钥为产品级，见 security.rs shortcut 说明）。
-        let summary = json!({
-            "ip": local_ip(),
-            "port": st.port,
-            "agentPort": st.port,
-            "deviceId": st.device_id,
-            "identity": "node",
-            "fp": fp,
-            "clusterId": c.cluster_id,
-            "clusterName": c.cluster_name,
-            "vip": c.vip_rw,
-            "vipRo": c.vip_ro,
-            "hasPassword": !meta.password_hash.is_empty(),
-            "phase": c.phase,
-            "nodeCount": c.nodes.len(),
-            "instances": local_instances,
-            "factory": is_factory(&meta),
-            "agentVersion": env!("CARGO_PKG_VERSION"),
-        });
+        let summary = discovery_summary(&st, is_joinable).await;
         let reply = json!({
             "proto": "mssqlha-discover/1",
             "enc": crate::security::discover_encrypt(&summary.to_string()).unwrap_or_default(),

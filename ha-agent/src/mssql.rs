@@ -187,9 +187,17 @@ async fn tiberius_exec(port: u16, user: &str, pass: &str, sql: &str) -> Result<(
     exec_sql(port, user, pass, sql).await
 }
 
+/// 获取该端口 SQL 实例的 SA 密码：优先 Agent 自身环境变量，其次从挂载的 docker.sock/容器运行时读取 SQL 容器环境变量。
+pub async fn sa_password(port: u16) -> Option<String> {
+    if let Some(s) = std::env::var("MSSQL_SA_PASSWORD").ok().filter(|s| !s.is_empty()) {
+        return Some(s);
+    }
+    crate::docker_api::sql_container_sa_password(port).await
+}
+
 /// 确保指定端口的 Ha 用户可用：
 /// 1) 先用 (login, password) 直登；
-/// 2) 失败走特权通道修库：SA 当前密码（调用方现填优先，回落环境变量）或 Windows 本机身份；
+/// 2) 失败走特权通道修库：SA 当前密码（调用方现填优先，回落 Agent/SQL 容器环境变量）或 Windows 本机身份；
 /// 3) 特权通道不可用 → needs_sa=true，控制端向用户要 SA 凭证后重试。
 /// 返回 (验证结果, 是否缺 SA 凭证)。密码不记日志不回传。
 pub async fn ensure_login(
@@ -208,8 +216,10 @@ pub async fn ensure_login(
         return (mk(true, format!("{} 登录成功", login), ver), false);
     }
 
-    let sa_cred = sa_pass.filter(|s| !s.is_empty()).map(|s| s.to_string())
-        .or_else(|| std::env::var("MSSQL_SA_PASSWORD").ok().filter(|s| !s.is_empty()));
+    let sa_cred = match sa_pass.filter(|s| !s.is_empty()) {
+        Some(s) => Some(s.to_string()),
+        None => sa_password(port).await,
+    };
 
     let sql = ensure_sql(login, pw);
     let mut last_err = String::new();

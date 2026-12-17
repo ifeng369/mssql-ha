@@ -426,6 +426,71 @@ fn mdns_collect() -> Vec<Value> {
 /// 控制端独立扫描：向本机各子网发 UDP :18631 定向广播，在线 agent 直接回包（1 包扫全网）。
 /// 广播与 mDNS 浏览并发跑，总耗时取两者最大（约 2s）；子网走 5 分钟缓存，不再每次起 powershell。
 /// 不依赖任何 agent 中转；跨网段节点用选择页“添加节点”手动补。
+fn brief_from_summary(d: &Value, rport: u16, self_ips: &[String], self_hint: bool) -> Option<Value> {
+    let rip = d.get("ip").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if rip.is_empty() || rip.parse::<std::net::Ipv4Addr>().is_err() { return None; }
+    let ip = if rport == 18630 { rip.clone() } else { format!("{}:{}", rip, rport) };
+    Some(serde_json::json!({
+        "ip": ip,
+        "fp": d.get("fp").and_then(|x| x.as_str()).unwrap_or(""),
+        "clusterId": d.get("clusterId").and_then(|x| x.as_str()).unwrap_or(""),
+        "clusterName": d.get("clusterName").and_then(|x| x.as_str()).unwrap_or(""),
+        "vip": d.get("vip").and_then(|x| x.as_str()).unwrap_or(""),
+        "vipRo": d.get("vipRo").and_then(|x| x.as_str()).unwrap_or(""),
+        "identity": d.get("identity").and_then(|x| x.as_str()).unwrap_or("node"),
+        "agentPort": d.get("agentPort").and_then(|x| x.as_u64()).unwrap_or(rport as u64),
+        "instances": d.get("instances").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "hasPassword": d.get("hasPassword").and_then(|x| x.as_bool()).unwrap_or(false),
+        "phase": d.get("phase").and_then(|x| x.as_str()).unwrap_or(""),
+        "nodeCount": d.get("nodeCount").and_then(|x| x.as_u64()).unwrap_or(0),
+        "factory": d.get("factory").and_then(|x| x.as_bool()).unwrap_or(false),
+        "isSelf": self_hint || self_ips.iter().any(|s| s == &rip),
+    }))
+}
+
+async fn tcp_discovery_collect(self_ips: &[String], kind: &str, cluster_id: &str) -> Vec<Value> {
+    let Ok(client) = security::https_client(std::time::Duration::from_millis(1200)) else { return Vec::new(); };
+    let mut hosts: Vec<String> = vec!["127.0.0.1".into()];
+    for ip in self_ips {
+        if !hosts.iter().any(|h| h == ip) { hosts.push(ip.clone()); }
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for host in hosts {
+        for port in [18630u16, 18632, 18634, 18640, 18642] {
+            let (client_c, kind_c, cid_c, host_c, self_c) = (
+                client.clone(), kind.to_string(), cluster_id.trim().to_string(),
+                host.clone(), self_ips.to_vec(),
+            );
+            let hint = host == "127.0.0.1";
+            set.spawn(async move {
+                let resp = client_c
+                    .post(format!("https://{}:{}/rpc", host_c, port))
+                    .json(&serde_json::json!({
+                        "method": "cluster.discovery",
+                        "params": { "kind": kind_c, "clusterId": cid_c }
+                    }))
+                    .send().await.ok()?;
+                let v: Value = resp.json().await.ok()?;
+                if v.get("error").is_some() { return None; }
+                let rport = v.get("agentPort").and_then(|x| x.as_u64()).unwrap_or(port as u64) as u16;
+                brief_from_summary(&v, rport, &self_c, hint)
+            });
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(r) = set.join_next().await {
+        if let Ok(Some(b)) = r {
+            let rip = b.get("ip").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let rport = b.get("agentPort").and_then(|x| x.as_u64()).unwrap_or(18630) as u16;
+            let fp = b.get("fp").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let key = if fp.is_empty() { format!("ip:{}", rip) } else { format!("fp:{}", fp) };
+            if seen.insert((key, rport)) { out.push(b); }
+        }
+    }
+    out
+}
+
 #[tauri::command]
 async fn scan_online() -> Result<Value, String> {
     let t0 = std::time::Instant::now();
@@ -434,10 +499,6 @@ async fn scan_online() -> Result<Value, String> {
     if subnets.is_empty() && self_ips.is_empty() {
         return Err("未找到本机局域网地址，无法扫描".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
     // 广播收包 + mDNS 浏览并发跑，总耗时取两者最大（约 2s）
     let (mut out, mdns_found): (Vec<Value>, Vec<Value>) = tokio::join!(
         broadcast_collect(&subnets, &self_ips, b"MSSQLHA_DISCOVER/1 scan"),
@@ -482,59 +543,20 @@ async fn scan_online() -> Result<Value, String> {
             "isSelf": self_ips.iter().any(|s| s == &rip),
         }));
     }
-    // 本机各 agent（可能非默认端口多开）：并发直连 status 确认在线后再列入；单请求 800ms 封顶，本阶段最多约 1s。
-    // 同端口已有本机条目 / 同 ip 已有条目不再重复推（与原串行逻辑一致，只是先并发收齐再合并）
+    // 本机 agent（含容器化/loopback）：HTTPS 发现回退，UDP 广播被 NAT 阻断时仍可发现。
     {
-        let mut set = tokio::task::JoinSet::new();
-        for sip in &self_ips {
-            for port in [18630u16, 18632, 18634, 18640, 18642] {
-                let (sip_c, client_c) = (sip.clone(), client.clone());
-                set.spawn(async move {
-                    let v: Value = match tokio::time::timeout(
-                        std::time::Duration::from_millis(800),
-                        client_c
-                            .post(format!("http://{}:{}/rpc", sip_c, port))
-                            .json(&serde_json::json!({ "method": "cluster.status", "params": {} }))
-                            .send(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(r)) => match r.json().await {
-                            Ok(v) => v,
-                            Err(_) => return None,
-                        },
-                        _ => return None, // 超时/拒连都视为该端口无 agent
-                    };
-                    if v.get("error").is_some() {
-                        return None;
-                    }
-                    let ip = if port == 18630 { sip_c.clone() } else { format!("{}:{}", sip_c, port) };
-                    Some(serde_json::json!({
-                        "ip": ip,
-                        "fp": v.get("fp").and_then(|x| x.as_str()).unwrap_or(""),
-                        "clusterName": v.get("clusterName").and_then(|x| x.as_str()).unwrap_or(""),
-                        "hasPassword": v.get("hasPassword").and_then(|x| x.as_bool()).unwrap_or(false),
-                        "phase": v.get("phase").and_then(|x| x.as_str()).unwrap_or(""),
-                        "nodeCount": v.get("nodes").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0),
-                        "factory": v.get("factory").and_then(|x| x.as_bool()).unwrap_or(false),
-                        "isSelf": true,
-                    }))
-                });
-            }
-        }
-        while let Some(r) = set.join_next().await {
-            if let Ok(Some(b)) = r {
-                let ip = b.get("ip").and_then(|x| x.as_str()).unwrap_or("");
-                let port = entry_port(ip);
-                let dup = out.iter().any(|x| {
-                    let x_ip = x.get("ip").and_then(|y| y.as_str()).unwrap_or("");
-                    (x.get("isSelf").and_then(|y| y.as_bool()).unwrap_or(false)
-                        && entry_port(x_ip) == port)
-                        || x_ip == ip
-                });
-                if !dup {
-                    out.push(b);
-                }
+        let found = tcp_discovery_collect(&self_ips, "join", "").await;
+        for b in found {
+            let ip = b.get("ip").and_then(|x| x.as_str()).unwrap_or("");
+            let port = entry_port(ip);
+            let dup = out.iter().any(|x| {
+                let x_ip = x.get("ip").and_then(|y| y.as_str()).unwrap_or("");
+                (x.get("isSelf").and_then(|y| y.as_bool()).unwrap_or(false)
+                    && entry_port(x_ip) == port)
+                    || x_ip == ip
+            });
+            if !dup {
+                out.push(b);
             }
         }
     }
@@ -554,10 +576,18 @@ async fn scan_online() -> Result<Value, String> {
 #[tauri::command]
 async fn scan_clusters() -> Result<Value, String> {
     let (self_ips, subnets) = cached_self_net().await;
-    if subnets.is_empty() {
+    if subnets.is_empty() && self_ips.is_empty() {
         return Err("未找到本机局域网地址，无法扫描".into());
     }
-    let out = broadcast_collect(&subnets, &self_ips, b"MSSQLHA_CLUSTER/1 scan").await;
+    let mut out = if subnets.is_empty() { Vec::new() } else {
+        broadcast_collect(&subnets, &self_ips, b"MSSQLHA_CLUSTER/1 scan").await
+    };
+    for b in tcp_discovery_collect(&self_ips, "cluster", "").await {
+        let dup = out.iter().any(|x| {
+            x.get("ip") == b.get("ip") && x.get("agentPort") == b.get("agentPort")
+        });
+        if !dup { out.push(b); }
+    }
     // 发现包只带节点真实 IP，VIP 不在其中：按节点上报的 vip 合成「集群 VIP」条目，便于登录页直连 VIP
     let mut vip_briefs: Vec<Value> = Vec::new();
     for b in out.iter() {
@@ -580,10 +610,19 @@ async fn scan_clusters() -> Result<Value, String> {
 /// 当前集群发现未加入实例：带集群 ID 查询，仅同集群设备应答（其他集群不暴露）
 #[tauri::command]
 async fn scan_joinable(cluster_id: String) -> Result<Value, String> {
+    let cid = cluster_id.trim().to_string();
+    if cid.is_empty() { return Ok(Value::Array(vec![])); }
     let (self_ips, subnets) = cached_self_net().await;
-    if subnets.is_empty() { return Ok(Value::Array(vec![])); }
-    let magic = format!("MSSQLHA_JOINABLE/1 {}", cluster_id.trim());
-    let out = broadcast_collect(&subnets, &self_ips, magic.as_bytes()).await;
+    let mut out = if subnets.is_empty() { Vec::new() } else {
+        let magic = format!("MSSQLHA_JOINABLE/1 {}", cid);
+        broadcast_collect(&subnets, &self_ips, magic.as_bytes()).await
+    };
+    for b in tcp_discovery_collect(&self_ips, "joinable", &cid).await {
+        let dup = out.iter().any(|x| {
+            x.get("ip") == b.get("ip") && x.get("agentPort") == b.get("agentPort")
+        });
+        if !dup { out.push(b); }
+    }
     Ok(Value::Array(out))
 }
 

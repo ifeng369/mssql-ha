@@ -2,6 +2,7 @@ use std::process::Command;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+#[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn vip_log(line: &str) {
@@ -74,6 +75,7 @@ fn ps(script: &str) -> Result<String, String> {
     else { Err(stdout) }
 }
 
+#[cfg(target_os = "windows")]
 fn prefix_to_mask(prefix: u32) -> String {
     let p = prefix.min(32);
     let v: u32 = if p == 0 { 0 } else { u32::MAX << (32 - p) };
@@ -129,6 +131,7 @@ pub(crate) fn legacy_bind_vip(vip: &str, mask: &str) -> Result<String, String> {
         return Err(msg);
     }
     let m = if mask.is_empty() { "255.255.0.0" } else { mask };
+    #[cfg(target_os = "windows")]
     let primary = crate::rpc::local_ip();
     #[cfg(target_os = "windows")]
     {
@@ -239,7 +242,7 @@ Write-Output ('OK|'+$idx)
     #[cfg(not(target_os = "windows"))]
     {
         let iface = primary_iface().ok_or("无法识别主网卡")?;
-        let cidr = format!("{}/{}", vip, m == "255.255.0.0" { "16" } else { "24" });
+        let cidr = format!("{}/{}", vip, if m == "255.255.0.0" { "16" } else { "24" });
         let status = Command::new("ip")
             .args(["addr", "add", &cidr, "dev", &iface])
             .status()

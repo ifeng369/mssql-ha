@@ -115,6 +115,12 @@ mod imp {
         out
     }
 
+    #[cfg(test)]
+    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
+        adapters().into_iter().flat_map(|a| a.ips.into_iter().take(a.ip_count).flatten())
+            .filter(|(ip, _)| !ip.is_loopback()).collect()
+    }
+
     fn mask_to_prefix(mask: &str) -> u8 {
         let Ok(ip) = mask.trim().parse::<Ipv4Addr>() else { return 24; };
         let bits = u32::from(ip);
@@ -593,6 +599,7 @@ mod imp {
     use std::net::Ipv4Addr;
     use std::process::Command;
 
+    #[allow(dead_code)]
     fn legacy_local_ipv4s() -> Vec<(Ipv4Addr, u8)> {
         let out = Command::new("sh")
             .args(["-c", "ip -4 -o addr show 2>/dev/null; hostname -I 2>/dev/null"])
@@ -614,10 +621,12 @@ mod imp {
         res
     }
 
+    #[allow(dead_code)]
     pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
         let v = linux_net::local_ipv4s_with_prefix();
         if !v.is_empty() { v } else { legacy_local_ipv4s() }
     }
+    #[allow(dead_code)]
     pub fn local_ipv4s() -> Vec<String> { local_ipv4s_with_prefix().into_iter().map(|(ip, _)| ip.to_string()).collect() }
     pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {
         match linux_net::bind_vip(vip, mask) {
@@ -642,6 +651,7 @@ mod imp {
                 .and_then(|s| if s.success() { Ok(()) } else { Err(format!("接口失败：{}；systemctl restart 失败", api_err)) }),
         }
     }
+    #[allow(dead_code)]
     pub fn stop_service(name: &str) -> Result<(), String> {
         match dbus_systemd::call_unit("StopUnit", name) {
             Ok(()) => Ok(()),
@@ -690,6 +700,7 @@ mod imp {
     pub fn reg_get_dword(_path: &str, _value: &str) -> Option<u32> { None }
     pub fn reg_set_sz(_path: &str, _value: &str, _data: &str) -> Result<(), String> { Err("Linux 不支持注册表".into()) }
     pub fn reg_set_dword(_path: &str, _value: &str, _data: u32) -> Result<(), String> { Err("Linux 不支持注册表".into()) }
+    #[allow(dead_code)]
     pub fn pid_alive(pid: u32) -> bool {
         if pid == 0 { return false; }
         unsafe { libc::kill(pid as i32, 0) == 0 }
@@ -701,6 +712,7 @@ mod imp {
     mod linux_net {
         use std::net::Ipv4Addr;
 
+        #[allow(dead_code)]
         pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
             unsafe {
                 let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -946,6 +958,7 @@ mod imp {
             body.extend_from_slice(&[0u8, 0u8]);
             call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "EnableUnitFiles", &body, "asbb")
         }
+        #[allow(dead_code)]
         pub fn disable_unit(unit: &str) -> Result<(), String> {
             let full = if unit.ends_with(".service") { unit.to_string() } else { format!("{}.service", unit) };
             let mut body = Vec::new();

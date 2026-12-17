@@ -107,12 +107,10 @@ pub async fn exec_sql(st: &Arc<AppState>, port: u16, stmt: &str) -> Result<Strin
             Err(e) => last = e,
         }
     }
-    if let Ok(sa) = std::env::var("MSSQL_SA_PASSWORD") {
-        if !sa.is_empty() {
-            match crate::mssql::sql_exec(port, "sa", &sa, stmt).await {
-                Ok(o) => return Ok(o),
-                Err(e) => last = e,
-            }
+    if let Some(sa) = crate::mssql::sa_password(port).await {
+        match crate::mssql::sql_exec(port, "sa", &sa, stmt).await {
+            Ok(o) => return Ok(o),
+            Err(e) => last = e,
         }
     }
     if let Ok(o) = crate::mssql::sql_exec_windows_auth(port, stmt).await { return Ok(o); }

@@ -166,12 +166,10 @@ pub(crate) async fn sql(st: &Arc<AppState>, port: u16, stmt: &str) -> Result<Str
             Err(e) => last = e,
         }
     }
-    if let Ok(sa) = std::env::var("MSSQL_SA_PASSWORD") {
-        if !sa.is_empty() {
-            match crate::mssql::sql_exec(port, "sa", &sa, stmt).await {
-                Ok(o) => return Ok(o),
-                Err(e) => last = e,
-            }
+    if let Some(sa) = crate::mssql::sa_password(port).await {
+        match crate::mssql::sql_exec(port, "sa", &sa, stmt).await {
+            Ok(o) => return Ok(o),
+            Err(e) => last = e,
         }
     }
     if let Ok(o) = crate::mssql::sql_exec_windows_auth(port, stmt).await { return Ok(o); }
@@ -194,12 +192,10 @@ pub(crate) async fn sql_sep(st: &Arc<AppState>, port: u16, stmt: &str, sep: &str
             Err(e) => last = e,
         }
     }
-    if let Ok(sa) = std::env::var("MSSQL_SA_PASSWORD") {
-        if !sa.is_empty() {
-            match crate::mssql::sql_exec_sep(port, "sa", &sa, stmt, sep).await {
-                Ok(o) => return Ok(o),
-                Err(e) => last = e,
-            }
+    if let Some(sa) = crate::mssql::sa_password(port).await {
+        match crate::mssql::sql_exec_sep(port, "sa", &sa, stmt, sep).await {
+            Ok(o) => return Ok(o),
+            Err(e) => last = e,
         }
     }
     Err(if last.is_empty() { "缺少数据库凭据（ha_sys 未初始化）".into() } else { last })
@@ -682,10 +678,8 @@ async fn open_keepalive(st: &Arc<AppState>, port: u16, db: &str) -> Option<crate
     if !admin_pw.is_empty() {
         if let Ok(c) = crate::mssql::DbConn::connect(port, db, "ha_admin", &admin_pw).await { return Some(c); }
     }
-    if let Ok(sa) = std::env::var("MSSQL_SA_PASSWORD") {
-        if !sa.is_empty() {
-            if let Ok(c) = crate::mssql::DbConn::connect(port, db, "sa", &sa).await { return Some(c); }
-        }
+    if let Some(sa) = crate::mssql::sa_password(port).await {
+        if let Ok(c) = crate::mssql::DbConn::connect(port, db, "sa", &sa).await { return Some(c); }
     }
     crate::mssql::DbConn::connect_integrated(port, db).await.ok()
 }
