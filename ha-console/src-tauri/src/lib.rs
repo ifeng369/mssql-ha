@@ -628,6 +628,13 @@ async fn scan_joinable(cluster_id: String) -> Result<Value, String> {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .manage(AgentTarget(Mutex::new(String::new())))
         .manage(AgentToken(Mutex::new(String::new())))
         .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, scan_clusters, scan_joinable, update_console, update_fetch, update_read_local, window_minimize, window_close])
