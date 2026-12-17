@@ -183,12 +183,6 @@ async fn tiberius_login(port: u16, user: &str, pass: &str) -> Result<String, Str
     if ver.is_empty() { Err("empty version".into()) } else { Ok(first_line(&ver, 160)) }
 }
 
-async fn tiberius_login_integrated(port: u16) -> Result<String, String> {
-    let rows = query_rows_integrated(port, "SET NOCOUNT ON; SELECT @@VERSION;").await?;
-    let ver = rows.iter().flat_map(|r| r.iter()).next().cloned().unwrap_or_default();
-    if ver.is_empty() { Err("empty version".into()) } else { Ok(first_line(&ver, 160)) }
-}
-
 async fn tiberius_exec(port: u16, user: &str, pass: &str, sql: &str) -> Result<(), String> {
     exec_sql(port, user, pass, sql).await
 }
@@ -252,11 +246,6 @@ pub async fn ensure_login(
         Ok(ver) => (mk(true, format!("账号不存在或密码已重置，已自动创建/更新 {} 并验证通过", login), ver), false),
         Err(_) => (mk(false, format!("已尝试建账户/重置密码但 {} 登录仍失败", login), String::new()), false),
     }
-}
-
-/// 查登录是否存在：返回 1/0
-fn exists_sql(login: &str) -> String {
-    format!("SET NOCOUNT ON; SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.server_principals WHERE name=N'{}') THEN 1 ELSE 0 END;", login.replace('\'', "''"))
 }
 
 /// 幂等确保批：没有则建（含 CHECK_POLICY）→ 密码统一改成配置密码 → 授 sysadmin
@@ -541,7 +530,7 @@ pub async fn ensure_native_tcp(port: u16) -> Result<Option<u16>, String> {
         {
             return Ok(None);
         }
-        let mut configs = native_service_configs().await;
+        let configs = native_service_configs().await;
         if configs.is_empty() { return Ok(None); }
         let idx = configs.iter().position(|c| c.port == port)
             .or_else(|| configs.iter().position(|c| !c.connected))

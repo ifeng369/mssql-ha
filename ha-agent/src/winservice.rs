@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 #[cfg(windows)]
 use windows::core::PCWSTR;
 #[cfg(windows)]
-use windows::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, WIN32_ERROR};
+use windows::Win32::Foundation::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
 #[cfg(windows)]
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,

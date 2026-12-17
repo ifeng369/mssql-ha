@@ -98,17 +98,13 @@ fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt().with_env_filter("info").try_init().ok();
     let cli = Cli::parse();
-    let (port, dir) = match &cli.cmd {
-        Cmd::Status => (18630u16, data_dir(18630)),
-        Cmd::Serve { port, data_dir: dd } => (
-            *port,
-            dd.as_ref()
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| data_dir(*port)),
-        ),
-        Cmd::Install { port } => (*port, data_dir(*port)),
-        Cmd::Uninstall => (18630u16, data_dir(18630)),
+    let dir = match &cli.cmd {
+        Cmd::Status | Cmd::Uninstall => data_dir(18630),
+        Cmd::Serve { port, data_dir: dd } => dd.as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| data_dir(*port)),
+        Cmd::Install { port } => data_dir(*port),
     };
     let data_dir = dir;
     std::fs::create_dir_all(&data_dir).ok();

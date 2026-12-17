@@ -316,26 +316,6 @@ impl Default for BackupPlan {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupFile {
-    pub name: String,
-    pub kind: String,
-    pub size: u64,
-    pub sha256: String,
-    /// 备份时间，如 2026-12-12 02:00:00
-    #[serde(default)]
-    pub mtime: String,
-    pub node_presence: std::collections::HashMap<NodeId, bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RpcRequest {
-    pub method: String,
-    #[serde(default)]
-    pub params: serde_json::Value,
-}
 
 /// 自动配置单步结果（SA 启用/密码/TCP/服务重启/防火墙逐项上报，密码不进 message）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

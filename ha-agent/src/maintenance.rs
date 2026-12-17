@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::rpc::{local_ip, AppState};
+use crate::rpc::AppState;
 use crate::sync;
 
 fn now_epoch() -> i64 {

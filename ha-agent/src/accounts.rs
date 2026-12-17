@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::model::ClusterAccount;
-use crate::rpc::{load_meta, AppState};
+use crate::rpc::AppState;
 
 fn ident(s: &str) -> String { format!("[{}]", s.replace(']', "]]")) }
 fn q(s: &str) -> String { s.replace('\'', "''") }

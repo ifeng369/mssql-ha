@@ -113,7 +113,10 @@ fn hex(bytes: &[u8]) -> String {
 /// HTTPS 客户端（TOFU pin；首次连接记住指纹，后续不一致则拒绝）。
 pub fn https_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
     let pins = std::sync::Arc::new(Mutex::new(load_pins()));
-    let cfg = rustls::ClientConfig::builder()
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("HTTPS 客户端 TLS 配置失败：{e}"))?
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(PinVerifier { pins }))
         .with_no_client_auth();

@@ -69,20 +69,6 @@ pub fn get(key: &str) -> Option<InstanceOwner> {
     fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 
-pub fn list() -> Vec<InstanceOwner> {
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(registry_dir()) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
-            if let Ok(s) = fs::read_to_string(&p) {
-                if let Ok(o) = serde_json::from_str::<InstanceOwner>(&s) { out.push(o); }
-            }
-        }
-    }
-    out
-}
-
 /// 绑定实例归属到指定集群；已被其他集群占用则拒绝
 pub fn claim(key: &str, cluster_id: &str, cluster_name: &str, node_ip: &str, agent_port: u16) -> Result<InstanceOwner, String> {
     if cluster_id.trim().is_empty() { return Err("集群 ID 为空，不能绑定实例".into()); }

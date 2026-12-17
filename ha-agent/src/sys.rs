@@ -7,7 +7,7 @@ mod imp {
     use std::path::Path;
     use windows::core::{PCWSTR, PWSTR, BSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, VARIANT_BOOL, ERROR_OBJECT_ALREADY_EXISTS,
+        VARIANT_BOOL, ERROR_OBJECT_ALREADY_EXISTS,
     };
     use windows::Win32::NetworkManagement::IpHelper::{
         CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry, FreeMibTable, GetAdaptersAddresses,
@@ -34,9 +34,6 @@ mod imp {
         SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
         SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
         SERVICE_STOPPED, SERVICE_WIN32, SERVICE_WIN32_OWN_PROCESS,
-    };
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
     use winreg::RegKey;
@@ -115,19 +112,6 @@ mod imp {
                 p = a.Next;
             }
         }
-        out
-    }
-
-    fn api_local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
-        let mut out = Vec::new();
-        for a in adapters() {
-            for item in a.ips.iter().take(a.ip_count).flatten() {
-                let (ip, plen) = *item;
-                if ip.is_loopback() || ip.octets()[0] == 169 && ip.octets()[1] == 254 { continue; }
-                if !out.iter().any(|(x, _)| *x == ip) { out.push((ip, plen)); }
-            }
-        }
-        out.sort();
         out
     }
 
@@ -456,28 +440,6 @@ mod imp {
         let so = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if out.status.success() { Ok(so) } else if !se.is_empty() { Err(se) } else { Err(so) }
-    }
-
-    fn legacy_local_ipv4s() -> Vec<(Ipv4Addr, u8)> {
-        let ps = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress,PrefixLength | ForEach-Object { '{0} {1}' -f $_.IPAddress,$_.PrefixLength }";
-        let Ok(out) = run_ps(ps) else { return Vec::new(); };
-        let mut res = Vec::new();
-        for line in out.lines() {
-            let mut it = line.split_whitespace();
-            let (ip, plen) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-            if let (Ok(a), Ok(p)) = (ip.parse::<Ipv4Addr>(), plen.parse::<u8>()) {
-                if !a.is_loopback() && !(a.octets()[0] == 169 && a.octets()[1] == 254) && (1..=32).contains(&p) && !res.iter().any(|(x, _)| *x == a) {
-                    res.push((a, p));
-                }
-            }
-        }
-        res.sort();
-        res
-    }
-
-    pub fn local_ipv4s_with_prefix() -> Vec<(Ipv4Addr, u8)> {
-        let v = api_local_ipv4s_with_prefix();
-        if !v.is_empty() { v } else { legacy_local_ipv4s() }
     }
 
     pub fn bind_vip(vip: &str, mask: &str) -> Result<String, String> {

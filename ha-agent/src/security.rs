@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use crate::util::{decode_b64, sha256_hex};
+use crate::util::sha256_hex;
 
 // ---------------------------------------------------------------------------
 // 1. RPC 鉴权 token
@@ -191,21 +191,6 @@ pub fn discover_encrypt(plain: &str) -> Result<String, String> {
     Ok(crate::util::b64_encode(&raw))
 }
 
-pub fn discover_decrypt(payload: &str) -> Result<String, String> {
-    use aes_gcm::aead::{Aead, Payload as AeadPayload};
-    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    let raw = decode_b64(payload.trim())?;
-    if raw.len() < 12 {
-        return Err("发现包长度非法".into());
-    }
-    let (nonce, ct) = raw.split_at(12);
-    let cipher = Aes256Gcm::new(&discover_key().into());
-    let plain = cipher
-        .decrypt(Nonce::from_slice(nonce), AeadPayload { msg: ct, aad: b"" })
-        .map_err(|_| "发现包解密失败（密钥不匹配或被篡改）".to_string())?;
-    String::from_utf8(plain).map_err(|_| "发现包明文非法".into())
-}
-
 // ---------------------------------------------------------------------------
 // 5. 更新包 Ed25519 验签框架
 // ---------------------------------------------------------------------------
@@ -246,132 +231,6 @@ pub fn verify_signature(file: &Path, sig_hex: &str) -> Result<bool, String> {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Windows DPAPI 凭据加密（落盘脱敏）
-// ---------------------------------------------------------------------------
-
-const DPAPI_PREFIX: &str = "DPAPI:";
-
-#[cfg(windows)]
-mod dpapi {
-    use std::ffi::c_void;
-    #[repr(C)]
-    struct DataBlob {
-        cb_data: u32,
-        pb_data: *mut u8,
-    }
-    #[link(name = "crypt32")]
-    extern "system" {
-        fn CryptProtectData(
-            data_in: *const DataBlob,
-            desc: *const u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            data_in: *const DataBlob,
-            desc: *mut *mut u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-        fn LocalFree(h: *mut c_void) -> *mut c_void;
-    }
-
-    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
-        let mut input = DataBlob {
-            cb_data: plain.len() as u32,
-            pb_data: plain.as_ptr() as *mut u8,
-        };
-        let mut output = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
-        let ok = unsafe {
-            CryptProtectData(
-                &input,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-                &mut output,
-            )
-        };
-        input.pb_data = std::ptr::null_mut();
-        if ok == 0 {
-            return Err("DPAPI 加密失败".into());
-        }
-        let bytes = unsafe {
-            std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec()
-        };
-        unsafe { LocalFree(output.pb_data as *mut c_void) };
-        Ok(bytes)
-    }
-
-    pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
-        let mut input = DataBlob {
-            cb_data: blob.len() as u32,
-            pb_data: blob.as_ptr() as *mut u8,
-        };
-        let mut output = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
-        let ok = unsafe {
-            CryptUnprotectData(
-                &input,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-                &mut output,
-            )
-        };
-        input.pb_data = std::ptr::null_mut();
-        if ok == 0 {
-            return Err("DPAPI 解密失败".into());
-        }
-        let bytes = unsafe {
-            std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec()
-        };
-        unsafe { LocalFree(output.pb_data as *mut c_void) };
-        Ok(bytes)
-    }
-}
-
-/// 加密凭据：Windows 用 DPAPI，其它平台回退到自密钥 XOR（由 util 提供）。
-pub fn encrypt_credential(plain: &str, key_material: &str) -> String {
-    if plain.is_empty() {
-        return String::new();
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(blob) = dpapi::protect(plain.as_bytes()) {
-            return format!("{}{}", DPAPI_PREFIX, crate::util::b64_encode(&blob));
-        }
-        // DPAPI 失败回退到兼容格式
-    }
-    crate::util::encrypt_secret(plain, key_material)
-}
-
-/// 解密凭据：同时兼容 DPAPI 新格式与旧 XOR 格式（平滑升级）。
-pub fn decrypt_credential(enc: &str, key_material: &str) -> String {
-    if enc.is_empty() {
-        return String::new();
-    }
-    #[cfg(windows)]
-    if let Some(blob_b64) = enc.strip_prefix(DPAPI_PREFIX) {
-        if let Ok(blob) = decode_b64(blob_b64) {
-            if let Ok(plain) = dpapi::unprotect(&blob) {
-                return String::from_utf8_lossy(&plain).to_string();
-            }
-        }
-        return String::new();
-    }
-    crate::util::decrypt_secret(enc, key_material)
-}
-
-// ---------------------------------------------------------------------------
 // 7. TLS：自签证书 + 客户端 TOFU pin
 // ---------------------------------------------------------------------------
 
@@ -409,7 +268,10 @@ pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConf
     let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
         .map_err(|e| format!("解析私钥失败：{}", e))?
         .ok_or("缺少私钥")?;
-    let mut cfg = rustls::ServerConfig::builder()
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS 协议版本配置失败：{}", e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("TLS 服务端配置失败：{}", e))?;
@@ -484,7 +346,10 @@ pub fn tls_client_config(dir: &Path) -> rustls::ClientConfig {
         path,
         alg: rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
     };
-    let mut cfg = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls 默认 provider 支持 TLS1.2/1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();

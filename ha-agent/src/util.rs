@@ -14,6 +14,7 @@ pub(crate) fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
 }
 
 /// 生成强随机密码（字母数字混合，长度 len）
+#[allow(dead_code)]
 pub(crate) fn random_password(len: usize) -> String {
     use rand::Rng;
     const CH: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";
@@ -22,6 +23,7 @@ pub(crate) fn random_password(len: usize) -> String {
 }
 
 /// 对称加密（SHA256 密钥流异或 + base64），仅用于配置落盘脱敏，明文不落盘
+#[allow(dead_code)]
 pub(crate) fn encrypt_secret(plain: &str, key_material: &str) -> String {
     if plain.is_empty() { return String::new(); }
     let key = sha256_hex(&format!("mssql-ha-secret-v1|{}", key_material));
@@ -44,6 +46,7 @@ pub(crate) fn encrypt_secret(plain: &str, key_material: &str) -> String {
     b64_encode(&out)
 }
 
+#[allow(dead_code)]
 pub(crate) fn decrypt_secret(enc: &str, key_material: &str) -> String {
     if enc.trim().is_empty() { return String::new(); }
     let Ok(data) = decode_b64(enc.trim()) else { return String::new(); };

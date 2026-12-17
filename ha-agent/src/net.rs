@@ -19,6 +19,7 @@ fn valid_vip(vip: &str) -> bool {
     vip.trim().parse::<std::net::Ipv4Addr>().is_ok()
 }
 
+#[cfg(not(windows))]
 pub fn primary_iface() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -153,7 +154,6 @@ Write-Output ('VIPSTATE|' + (ConvertTo-Json -Compress -Depth 4 $obj))
         let out = ps(&inspect)?;
         let line = out.lines().find(|l| l.starts_with("VIPSTATE|")).ok_or_else(|| format!("无法读取网卡信息：{}", out.trim()))?;
         let info: serde_json::Value = serde_json::from_str(&line["VIPSTATE|".len()..]).map_err(|e| e.to_string())?;
-        let idx = info.get("ifaceIndex").and_then(|x| x.as_u64()).unwrap_or(0);
         let was_dhcp = info.get("dhcp").and_then(|x| x.as_bool()).unwrap_or(false);
         let prefix = info.get("prefix").and_then(|x| x.as_u64()).unwrap_or(24).clamp(8, 30);
         let primary_ip = info.get("primary").and_then(|x| x.as_str()).unwrap_or(&primary).to_string();

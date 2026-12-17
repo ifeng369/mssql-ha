@@ -1,6 +1,5 @@
 ﻿use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,7 +45,6 @@ pub struct AppState {
     pub port: u16,
     pub cluster: RwLock<ClusterStatus>,
     pub plan: RwLock<BackupPlan>,
-    pub files: RwLock<Vec<BackupFile>>,
     pub pairing: tokio::sync::Mutex<PairingManager>,
     pub logs: RwLock<Vec<LogEntry>>,
     pub update_prog: tokio::sync::Mutex<crate::update::UpdateProgress>,
@@ -238,8 +236,7 @@ impl AppState {
             port,
             cluster: RwLock::new(cluster),
             plan: RwLock::new(plan),
-            files: RwLock::new(vec![]),
-            pairing: tokio::sync::Mutex::new(pairing),
+                pairing: tokio::sync::Mutex::new(pairing),
             logs: RwLock::new(logs),
             update_prog: tokio::sync::Mutex::new(crate::update::UpdateProgress::default()),
             sync: RwLock::new(sync_state),
@@ -903,10 +900,6 @@ fn mssql_default_port() -> u16 {
     std::env::var("MSSQL_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(1433)
 }
 
-fn check_login(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128
-}
-
 async fn db_alive(port: u16) -> bool {
     tokio::time::timeout(Duration::from_millis(700), tokio::net::TcpStream::connect(("127.0.0.1", port)))
         .await.ok().and_then(|r| r.ok()).is_some()
@@ -919,13 +912,6 @@ async fn instance_key_for_port(port: u16) -> String {
     } else {
         crate::registry::instance_key("native", "default", port)
     }
-}
-
-/// 绑定本机实例到当前集群（其他集群已占用则拒绝）
-async fn claim_local_instance(st: &AppState, port: u16) -> Result<(), String> {
-    let meta = load_meta(st);
-    let key = instance_key_for_port(port).await;
-    crate::registry::claim(&key, &meta.cluster_id, &meta.cluster_name, &local_ip(), st.port).map(|_| ())
 }
 
 fn now_stamp() -> String {
@@ -976,39 +962,6 @@ fn sha256_hex(s: &str) -> String {
     let mut h = Sha256::new();
     h.update(s.as_bytes());
     format!("{:x}", h.finalize())
-}
-
-fn register_node(c: &mut ClusterStatus, ip: String, info: Option<Value>) {
-    if c.nodes.iter().any(|n| n.ip == ip) { return; }
-    let idx = c.nodes.len() + 1;
-    let (hostname, os, mv, deployed) = if let Some(v) = info {
-        (
-            v.get("hostname").and_then(|x| x.as_str()).unwrap_or(&format!("db-{}", idx)).to_string(),
-            v.get("os").and_then(|x| x.as_str()).unwrap_or("unknown").to_string(),
-            v.get("mssqlVersion").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            v.get("mssqlDeployed").and_then(|x| x.as_bool()).unwrap_or(false),
-        )
-    } else {
-        (format!("db-{}", idx), "unknown".to_string(), String::new(), false)
-    };
-    c.nodes.push(HaNode {
-        id: format!("n{}", idx),
-        hostname,
-        ip,
-        os,
-        agent_version: env!("CARGO_PKG_VERSION").into(),
-        mssql_version: mv,
-        mssql_deployed: deployed,
-        mssql: vec![],
-        db_running: true,
-        mssql_checked_at: String::new(),
-        phase: Phase::Paired,
-        role: Role::Secondary,
-        lag_ms: 0,
-        online: true,
-        is_leader: false,
-        ..Default::default()
-    });
 }
 
 /// 合并远端节点信息（按 ip+端口）：本机节点以本地为准，不被远端覆盖
@@ -1160,10 +1113,6 @@ async fn rpc_peer_at(ip: &str, port: u16, method: &str, params: Value) {
     let _ = client.post(&url).json(&json!({"method": method, "params": params})).send().await;
 }
 
-async fn rpc_peer(ip: &str, method: &str, params: Value) {
-    rpc_peer_at(ip, 18630, method, params).await;
-}
-
 async fn rpc_peer_st(st: &AppState, ip: &str, method: &str, params: Value) {
     let p = peer_agent_port(st, ip).await;
     rpc_peer_at(ip, p, method, params).await;
@@ -1179,10 +1128,6 @@ async fn rpc_peer_result_port(ip: &str, port: u16, method: &str, params: Value) 
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     if let Some(err) = v.get("error").and_then(|x| x.as_str()) { return Err(err.to_string()); }
     Ok(v.get("result").cloned().unwrap_or(v))
-}
-
-async fn rpc_peer_result(ip: &str, method: &str, params: Value) -> Result<Value, String> {
-    rpc_peer_result_port(ip, 18630, method, params).await
 }
 
 async fn rpc_node_result(st: &AppState, ip: &str, method: &str, params: Value) -> Result<Value, String> {
@@ -1287,7 +1232,7 @@ pub async fn restore_vip_on_boot(st: Arc<AppState>) {
     if Some(&me) != ro_ip.as_ref() { unbind_vip_on(&st, &me, &vip_ro).await; }
 }
 
-async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &str) -> Result<Value, String> {
+async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &str) -> Result<Value, String> {
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!({}));
     match method {
@@ -1762,11 +1707,6 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, peer_ip: &st
                 if aneeds { return Err(format!("NEED_SA|{}", achk.message)); }
                 if !achk.ok { return Err(format!("管理账户初始化未通过：{}", achk.message)); }
             }
-            let from_ip = if peer_ip == "127.0.0.1" {
-                params.get("node").and_then(|v| v.get("ip")).and_then(|x| x.as_str()).unwrap_or("").to_string()
-            } else {
-                peer_ip.to_string()
-            };
             let ha_enc = crate::util::encrypt_secret(&ha_sys_pw, &password_hash);
             let admin_enc = crate::util::encrypt_secret(&ha_admin_pw, &password_hash);
             {

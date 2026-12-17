@@ -8,12 +8,11 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
-use crate::model::{ClusterMeta, SyncItem, SyncState};
+use crate::model::{SyncItem, SyncState};
 use crate::rpc::{load_meta, local_ip, save_meta, AppState};
 
 const CHANNEL: &str = "logship";
 const CHUNK: u64 = 512 * 1024;
-const KEEP_LOGS: usize = 120;
 /// 同步滞后告警阈值（秒）
 const LAG_WARN_SEC: u64 = 60;
 /// 空闲时自适应间隔上限（秒）：无写入时每小时一次日志同步
@@ -207,11 +206,6 @@ pub(crate) async fn sql_sep(st: &Arc<AppState>, port: u16, stmt: &str, sep: &str
 }
 
 /// 用户数据库列表（排除系统库和离线库）
-pub async fn user_databases(st: &Arc<AppState>) -> Result<Vec<String>, String> {
-    let port = local_port(st).await;
-    user_databases_port(st, port).await
-}
-
 pub async fn user_databases_port(st: &Arc<AppState>, port: u16) -> Result<Vec<String>, String> {
     let out = sql_sep(st, port, "SET NOCOUNT ON; SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0 ORDER BY name;", "").await?;
     Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
@@ -376,11 +370,6 @@ pub async fn current_at(st: &Arc<AppState>, port: Option<u16>) -> SyncState {
     s
 }
 
-/// 启动同步（多库）；dbs 为空时使用已保存配置，再空则自动选全部用户库
-pub async fn start(st: &Arc<AppState>, dbs: Option<Vec<String>>) -> Result<SyncState, String> {
-    start_port(st, dbs, None).await
-}
-
 pub async fn start_port(st: &Arc<AppState>, dbs: Option<Vec<String>>, port: Option<u16>) -> Result<SyncState, String> {
     let port = match port { Some(p) if p != 0 => p, _ => local_port(st).await };
     reset_track_port(port);
@@ -506,19 +495,11 @@ pub async fn start_all(st: &Arc<AppState>, dbs: Option<Vec<String>>) -> Result<(
     match first_err { Some(e) => Err(e), None => Ok(()) }
 }
 
-pub async fn reseed(st: &Arc<AppState>) -> Result<SyncState, String> {
-    reseed_port(st, None).await
-}
-
 pub async fn reseed_port(st: &Arc<AppState>, port: Option<u16>) -> Result<SyncState, String> {
     let p = match port { Some(p) if p != 0 => p, _ => local_port(st).await };
     let dbs = { let s = state_for(st, p).await; if s.databases.is_empty() { vec![] } else { s.databases.clone() } };
     if dbs.is_empty() { return Err("尚未设置同步数据库".into()); }
     start_port(st, Some(dbs), Some(p)).await
-}
-
-pub async fn stop(st: &Arc<AppState>) -> SyncState {
-    stop_port(st, None).await
 }
 
 pub async fn stop_port(st: &Arc<AppState>, port: Option<u16>) -> SyncState {
