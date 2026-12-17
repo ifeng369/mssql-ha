@@ -119,6 +119,10 @@ fn main() -> anyhow::Result<()> {
             run_serve_entry(port, data_dir)?;
         }
         Cmd::Install { port } => {
+            if let Some(reason) = unsupported_container_reason() {
+                eprintln!("{}", reason);
+                std::process::exit(1);
+            }
             if let Err(e) = service_install(port, &data_dir.to_string_lossy()) {
                 eprintln!("{}", e);
                 std::process::exit(1);
@@ -136,6 +140,10 @@ fn main() -> anyhow::Result<()> {
 
 /// 前台/服务统一入口：Windows 先尝试 SCM 服务模式，交互式（1063）回落前台；随后获取单实例锁。
 fn run_serve_entry(port: u16, data_dir: std::path::PathBuf) -> anyhow::Result<()> {
+    if let Some(reason) = unsupported_container_reason() {
+        eprintln!("{}", reason);
+        std::process::exit(1);
+    }
     #[cfg(windows)]
     {
         if winservice::try_run_as_service(port, data_dir.clone()).map_err(anyhow::Error::msg)? {
@@ -355,4 +363,77 @@ fn data_dir(_port: u16) -> std::path::PathBuf {
         }
     }
     dir
+}
+
+#[cfg(any(target_os = "linux", test))]
+const WINDOWS_CONTAINER_UNSUPPORTED: &str = "不支持在 Windows 主机上的容器中运行 ha-agent（WSL2/Docker Desktop/Podman machine 等）。请改用原生 Windows 服务部署：ha-agent.exe install 或 ha-agent.exe serve；Windows 上仅 SQL Server 实例可以使用容器部署（MSSQL_INSTALL_MODE=docker|podman）。";
+
+/// 仅当明确处于容器内且内核来自 Windows/WSL 时拒绝；原生 Linux 或非容器环境不受影响。
+#[cfg(any(target_os = "linux", test))]
+fn windows_container_block(osrelease: &str, proc_version: &str, in_container: bool) -> Option<&'static str> {
+    if !in_container {
+        return None;
+    }
+    let osrelease = osrelease.to_ascii_lowercase();
+    let proc_version = proc_version.to_ascii_lowercase();
+    let windows_kernel = osrelease.contains("microsoft")
+        || osrelease.contains("wsl")
+        || proc_version.contains("microsoft")
+        || proc_version.contains("wsl");
+    windows_kernel.then_some(WINDOWS_CONTAINER_UNSUPPORTED)
+}
+
+#[cfg(target_os = "linux")]
+fn unsupported_container_reason() -> Option<&'static str> {
+    let proc1_env = std::fs::read("/proc/1/environ").unwrap_or_default();
+    let container_env = proc1_env
+        .split(|b| *b == 0)
+        .any(|kv| kv == b"container=podman" || kv == b"container=docker");
+    let in_container = std::path::Path::new("/.dockerenv").exists()
+        || std::path::Path::new("/run/.containerenv").exists()
+        || container_env
+        || std::fs::read_to_string("/proc/1/cgroup")
+            .map(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("docker") || s.contains("podman") || s.contains("kubepods") || s.contains("libpod")
+            })
+            .unwrap_or(false);
+    if !in_container {
+        return None;
+    }
+    let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let version = std::fs::read_to_string("/proc/version").unwrap_or_default();
+    windows_container_block(&osrelease, &version, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported_container_reason() -> Option<&'static str> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_container_on_windows_wsl_kernel() {
+        assert!(windows_container_block(
+            "6.18.58.1-microsoft-standard-WSL2",
+            "Linux version 6.18.58.1-microsoft-standard-WSL2",
+            true
+        )
+        .is_some());
+        assert!(windows_container_block("5.15.0-wsl2", "", true).is_some());
+    }
+
+    #[test]
+    fn allows_linux_and_non_container() {
+        assert!(windows_container_block("6.8.0-1018-azure", "Linux version 6.8.0", true).is_none());
+        assert!(windows_container_block(
+            "6.18.58.1-microsoft-standard-WSL2",
+            "Linux version 6.18.58.1-microsoft-standard-WSL2",
+            false
+        )
+        .is_none());
+    }
 }

@@ -1,4 +1,6 @@
-# Linux Agent image for scheme A: rootful Docker/Podman + host network + NET_ADMIN.
+# Linux Agent image for scheme A: rootful Docker/Podman on Linux hosts + host network + NET_ADMIN.
+# 仅支持 Linux 宿主机；不支持在 Windows（Docker Desktop/WSL2/Podman machine）容器中运行 Agent。
+# Windows 请使用原生 ha-agent.exe（SCM 服务），SQL Server 实例可继续使用容器。
 ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 

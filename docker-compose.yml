@@ -1,3 +1,4 @@
+# 仅支持 Linux 宿主机；Windows 不支持容器运行 Agent，请改用原生 Windows SCM 服务。
 # Linux 方案 A：rootful Docker/Podman + host 网络 + NET_ADMIN。
 # - SQL 容器需使用 host 网络，或 -p 127.0.0.1:1433:1433 等把端口发布到宿主机回环。
 # - Podman：socket 挂载改为 /run/podman/podman.sock，并设置 MSSQL_CONTAINER_RUNTIME=podman。
