@@ -973,6 +973,21 @@ async fn wait_apply_all(st: &Arc<AppState>, port: u16, ip: &str, agent_port: u16
     Ok(())
 }
 
+async fn request_reseed(st: &Arc<AppState>, port: u16, db: &str, ip: &str, agent_port: u16, lead_port: u16) {
+    let host = if ip == local_ip() { "127.0.0.1" } else { ip };
+    if let Ok(client) = crate::security::https_builder().timeout(Duration::from_secs(30)).build() {
+        let _ = client.post(format!("https://{}:{}/rpc", host, agent_port))
+            .json(&json!({"method":"sync.reseed","params":{"dbPort":lead_port}}))
+            .send().await;
+    }
+    mutate(st, port, |s| update_item(s, db, |x| {
+        x.full_file.clear();
+        x.seq = 0;
+        x.initialized = false;
+        x.last_error.clear();
+    })).await;
+}
+
 async fn secondary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
     let dbs = { let s = state_for(st, port).await; s.databases.clone() };
     if dbs.is_empty() { return Ok(()); }
@@ -1017,17 +1032,7 @@ async fn secondary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
             let cur_seq = { let s = state_for(st, port).await; item_of(&s, &db).seq };
             if let Some(next_seq) = man.logs.iter().map(|(_, seq, _, _, _)| *seq).filter(|s| *s > cur_seq).min() {
                 if next_seq > cur_seq + 1 {
-                    let host = if ip == local_ip() { "127.0.0.1" } else { ip.as_str() };
-                    let client = crate::security::https_builder().timeout(Duration::from_secs(5)).build().map_err(|e| e.to_string())?;
-                    let _ = client.post(format!("https://{}:{}/rpc", host, agent_port))
-                        .json(&json!({"method":"sync.reseed","params":{"dbPort":lead_port}}))
-                        .send().await;
-                    mutate(st, port, |s| update_item(s, &db, |x| {
-                        x.full_file.clear();
-                        x.seq = 0;
-                        x.initialized = false;
-                        x.last_error.clear();
-                    })).await;
+                    request_reseed(st, port, &db, &ip, agent_port, lead_port).await;
                     let _ = st.push_log("warn", "sync", format!(
                         "日志链不连续（实例端口 {} 数据库 {}：期望 seq {}，主节点最早 {}），请求重新全量",
                         port, db, cur_seq + 1, next_seq)).await;
@@ -1037,12 +1042,7 @@ async fn secondary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
             if let Err(e) = wait_apply_all(st, port, &ip, agent_port, lead_port, &db, &man).await {
                 // 日志链 LSN 不连续（主节点重做全量或链被覆盖）：清空基线，下轮重新拉全量
                 if e.contains("too early") || e.contains("4326") || e.contains("LSN") {
-                    mutate(st, port, |s| update_item(s, &db, |x| {
-                        x.full_file.clear();
-                        x.seq = 0;
-                        x.initialized = false;
-                        x.last_error = e.clone();
-                    })).await;
+                    request_reseed(st, port, &db, &ip, agent_port, lead_port).await;
                     let _ = st.push_log("warn", "sync", format!("日志 LSN 不一致（实例端口 {} 数据库 {}），重新拉取全量基线：{}", port, db, e)).await;
                     return Ok(());
                 }

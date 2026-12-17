@@ -169,7 +169,7 @@ async fn socket_password(port: u16) -> Option<String> {
 
 async fn cli_inspect_password(port: u16) -> Option<String> {
     let (name, rt) = crate::mssql::container_for_port(port).await?;
-    let mut c = tokio::process::Command::new(rt);
+    let mut c = tokio::process::Command::new(crate::mssql::runtime_executable(&rt));
     c.args(["inspect", "--format", "{{json .Config.Env}}", &name]);
     #[cfg(windows)]
     {

@@ -175,7 +175,17 @@ Stop-Service MssqlHAAgent
 
 - 服务名固定为 `MssqlHAAgent`，启动命令会自动带上安装时的 `--data-dir`。
 - 服务默认使用安装用户的数据目录：`%LOCALAPPDATA%\MssqlHA\agent`。安装前可通过 `MSSQLHA_DATA_DIR` 改变数据目录；切换数据目录或用户前请先 `Stop-Service` 并 `uninstall` 再重新安装。
-- **服务不会继承当前 PowerShell 的临时环境变量**。若 SQL Server 在容器中，需把 `MSSQL_INSTALL_MODE`、`MSSQL_CONTAINER_RUNTIME`、可选的 `MSSQL_SA_PASSWORD`、`HA_SELF_IP` 配置为系统环境变量（管理员 `setx /M`，设置后重启服务或主机）再启动服务。
+- **服务不会继承当前 PowerShell 的临时环境变量**。若 SQL Server 在容器中，需把 `MSSQL_INSTALL_MODE`、`MSSQL_CONTAINER_RUNTIME`、可选的 `MSSQL_SA_PASSWORD`、`HA_SELF_IP` 配置为系统环境变量（管理员 `setx /M`，设置后重启服务或主机）再启动服务。也可以写入服务专属 `Environment` 注册表值（`REG_MULTI_SZ`），重启 `MssqlHAAgent` 后生效：
+
+  ```powershell
+  New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\MssqlHAAgent" -Name Environment -PropertyType MultiString -Force -Value @(
+    "MSSQL_INSTALL_MODE=podman",
+    "MSSQL_CONTAINER_RUNTIME=podman",
+    "MSSQLHA_DATA_DIR=C:\Users\<用户>\AppData\Local\MssqlHA\agent"
+  )
+  ```
+
+  服务账户（LocalSystem）访问用户级 Podman machine 时通常还需提供该连接的 `CONTAINER_HOST` 与 `CONTAINER_SSHKEY`（从 `podman system connection list --format json` 读取 URI 和 Identity 路径），否则容器发现会失败。
 - 服务停止会调用清理逻辑释放本机绑定的 VIP。
 - 安装/卸载、配置 SQL Server、绑定 VIP 均需要管理员权限。
 

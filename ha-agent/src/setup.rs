@@ -18,7 +18,15 @@ async fn restart_service(name: &str) -> Result<(), String> {
 }
 
 pub async fn run_setup(login: &str, sa_password: &str, port: u16, sa_current: Option<&str>) -> MssqlSetupReport {
-    let rt = crate::mssql::runtime_from_env();
+    let env_rt = std::env::var("MSSQL_CONTAINER_RUNTIME").ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "docker" || s == "podman");
+    let rt = match env_rt {
+        Some(rt) => rt,
+        None => if crate::mssql::runtime_available("docker").await { "docker".into() }
+            else if crate::mssql::runtime_available("podman").await { "podman".into() }
+            else { crate::mssql::runtime_from_env() },
+    };
     let mode =
         crate::mssql::resolve_mode(&std::env::var("MSSQL_INSTALL_MODE").unwrap_or_default(), &rt)
             .await;

@@ -105,6 +105,7 @@ fn main() -> anyhow::Result<()> {
     };
     let data_dir = dir;
     std::fs::create_dir_all(&data_dir).ok();
+    security::set_data_dir(&data_dir);
 
     match cli.cmd {
         Cmd::Status => {

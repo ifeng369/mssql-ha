@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -60,14 +60,22 @@ pub fn https_client_builder(dir: &Path) -> reqwest::ClientBuilder {
         .use_preconfigured_tls(tls_client_config(dir))
 }
 
+/// 进程启动时由 CLI `--data-dir` 注入，覆盖环境变量与平台默认路径。
+pub fn set_data_dir(dir: &Path) {
+    let _ = DATA_DIR.set(dir.to_path_buf());
+}
+
 /// 与 main.rs data_dir() 一致；单实例互斥保证目录唯一，st-less 辅助函数用它构造客户端。
 pub fn default_dir() -> PathBuf {
+    if let Some(dir) = DATA_DIR.get() { return dir.clone(); }
     if let Ok(v) = std::env::var("MSSQLHA_DATA_DIR") {
         let v = v.trim().to_string();
         if !v.is_empty() { return PathBuf::from(v); }
     }
     dirs::data_local_dir().map(|d| d.join("MssqlHA").join("agent")).unwrap_or_else(|| PathBuf::from("./data"))
 }
+
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// 无参版本：从默认数据目录读取 token/pin，所有出站调用点统一使用。
 pub fn https_builder() -> reqwest::ClientBuilder {

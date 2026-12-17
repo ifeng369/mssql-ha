@@ -56,13 +56,70 @@ pub async fn resolve_mode(req: &str, runtime: &str) -> &'static str {
     }
 }
 
+fn runtime_env_override() -> Option<String> {
+    let v = std::env::var("MSSQL_CONTAINER_RUNTIME").ok()?.trim().to_ascii_lowercase();
+    if v == "docker" || v == "podman" { Some(v) } else { None }
+}
+
 /// 容器运行时命令（默认 docker；本机是 podman 就设 podman）
 pub fn runtime_from_env() -> String {
-    std::env::var("MSSQL_CONTAINER_RUNTIME").unwrap_or_else(|_| "docker".into())
+    runtime_env_override().unwrap_or_else(|| "docker".into())
+}
+
+fn runtime_candidates(rt: &str) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        let exe = if rt == "podman" { "podman.exe" } else { "docker.exe" };
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if rt == "podman" {
+                out.push(PathBuf::from(&local).join(r"Programs\Podman\podman.exe"));
+            }
+        }
+        if rt == "podman" {
+            out.push(PathBuf::from(r"C:\Program Files\RedHat\Podman\podman.exe"));
+            out.push(PathBuf::from(r"C:\Program Files\Podman\podman.exe"));
+            out.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\podman.exe"));
+            if let Ok(users) = std::fs::read_dir(r"C:\Users") {
+                for u in users.flatten() {
+                    out.push(u.path().join(r"AppData\Local\Programs\Podman\podman.exe"));
+                }
+            }
+        } else {
+            out.push(PathBuf::from(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                out.push(dir.join(exe));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in ["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] {
+            out.push(PathBuf::from(dir).join(rt));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                out.push(dir.join(rt));
+            }
+        }
+    }
+    out
+}
+
+fn resolve_runtime_executable(rt: &str) -> Option<std::path::PathBuf> {
+    runtime_candidates(rt).into_iter().find(|p| p.is_file())
+}
+
+/// 解析容器 CLI 的绝对路径，兼容服务账户 PATH 不完整；逻辑运行时名保持不变。
+pub fn runtime_executable(rt: &str) -> std::path::PathBuf {
+    resolve_runtime_executable(rt).unwrap_or_else(|| std::path::PathBuf::from(rt))
 }
 
 pub async fn runtime_available(runtime: &str) -> bool {
-    let mut c = tokio::process::Command::new(runtime);
+    let mut c = tokio::process::Command::new(runtime_executable(runtime));
     c.args(["info"]);
     #[cfg(windows)]
     {
@@ -282,7 +339,7 @@ fn first_line(s: &str, max: usize) -> String {
 
 /// `ps -a` 解析出 (容器名, 是否运行中, 端口映射原文)
 async fn container_ps_ports(rt: &str) -> Vec<(String, bool, String)> {
-    let mut c = tokio::process::Command::new(rt);
+    let mut c = tokio::process::Command::new(runtime_executable(rt));
     c.args(["ps", "-a", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}"]);
     #[cfg(windows)]
     {
@@ -307,18 +364,26 @@ fn port_mapped(ports: &str, port: u16) -> bool {
 
 /// 本机端口对应的运行中 MSSQL 容器（容器化部署时）；返回 (容器名, 运行时)
 pub async fn container_for_port(port: u16) -> Option<(String, String)> {
-    let rt = runtime_from_env();
-    if rt != "podman" && rt != "docker" { return None; }
-    let list = container_ps_ports(&rt).await;
-    list.into_iter()
-        .find(|(_, up, ports)| *up && port_mapped(ports, port))
-        .map(|(n, _, _)| (n, rt))
+    let candidates: Vec<String> = match runtime_env_override() {
+        Some(rt) => vec![rt],
+        None => ["docker", "podman"].into_iter()
+            .filter(|rt| resolve_runtime_executable(rt).is_some())
+            .map(|rt| rt.to_string())
+            .collect(),
+    };
+    for rt in candidates {
+        let list = container_ps_ports(&rt).await;
+        if let Some((n, _, _)) = list.into_iter().find(|(_, up, ports)| *up && port_mapped(ports, port)) {
+            return Some((n, rt));
+        }
+    }
+    None
 }
 
 /// 容器内执行 shell（建目录等）；非容器直接返回 Ok
 pub async fn container_shell(port: u16, cmd: &str) -> Result<(), String> {
     let Some((name, rt)) = container_for_port(port).await else { return Ok(()); };
-    let mut c = tokio::process::Command::new(rt);
+    let mut c = tokio::process::Command::new(runtime_executable(&rt));
     c.args(["exec", &name, "sh", "-c", cmd]);
     #[cfg(windows)]
     {
@@ -335,7 +400,7 @@ pub async fn container_shell(port: u16, cmd: &str) -> Result<(), String> {
 /// 宿主机文件 → 本机容器（非容器无需拷贝）
 pub async fn container_copy_in(port: u16, host: &std::path::Path, container_path: &str) -> Result<(), String> {
     let Some((name, rt)) = container_for_port(port).await else { return Ok(()); };
-    let mut c = tokio::process::Command::new(rt);
+    let mut c = tokio::process::Command::new(runtime_executable(&rt));
     c.args(["cp", &host.to_string_lossy().to_string(), &format!("{}:{}", name, container_path)]);
     #[cfg(windows)]
     {
@@ -353,7 +418,7 @@ pub async fn container_copy_in(port: u16, host: &std::path::Path, container_path
 pub async fn container_copy_out(port: u16, container_path: &str, host: &std::path::Path) -> Result<(), String> {
     let Some((name, rt)) = container_for_port(port).await else { return Ok(()); };
     if let Some(p) = host.parent() { let _ = std::fs::create_dir_all(p); }
-    let mut c = tokio::process::Command::new(rt);
+    let mut c = tokio::process::Command::new(runtime_executable(&rt));
     c.args(["cp", &format!("{}:{}", name, container_path), &host.to_string_lossy().to_string()]);
     #[cfg(windows)]
     {
@@ -380,7 +445,7 @@ pub async fn find_free_port(start: u16) -> u16 {
 }
 
 async fn command_exists(cmd: &str) -> bool {
-    let mut c = tokio::process::Command::new(cmd);
+    let mut c = tokio::process::Command::new(runtime_executable(cmd));
     c.arg("--version");
     #[cfg(windows)]
     {
@@ -406,7 +471,7 @@ fn parse_container_host_port(ports: &str) -> u16 {
 }
 
 async fn list_container_instances(rt: &str) -> Vec<crate::model::DbInstance> {
-    let mut c = tokio::process::Command::new(rt);
+    let mut c = tokio::process::Command::new(runtime_executable(rt));
     c.args(["ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"]);
     #[cfg(windows)]
     {
