@@ -527,7 +527,7 @@ fn prune_chain_dir_impl(dir: &Path, trash: Option<&Path>) -> Vec<String> {
     let full_name = fulls[0].0.clone();
     let full_epoch = fulls[0].2;
     let mut removed = Vec::new();
-    let mut discard = |name: &str, path: &Path| -> bool {
+    let discard = |name: &str, path: &Path| -> bool {
         if let Some(t) = trash {
             if fs::create_dir_all(t).is_err() { return false; }
             fs::rename(path, t.join(name)).is_ok()

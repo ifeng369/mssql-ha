@@ -1,5 +1,4 @@
 //! agent 与 updater 共用的小工具（hex/base64/sha256/文件读写/口令哈希/凭据加密），零新依赖。
-
 use sha2::{Digest, Sha256};
 use std::io::Read;
 

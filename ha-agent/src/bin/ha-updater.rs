@@ -3,11 +3,22 @@
 //! 自举：包里带新 updater 时先自替换（旧的 rename 留 .old，下次启动再清）。
 //! 只写 result.json，不打日志文件：`{"version","ok","message","steps","time"}`。
 
-#[path = "../util.rs"]
-mod util;
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("读取文件失败：{}", e))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取文件失败：{}", e))?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
 
 #[derive(Default)]
 struct Args {
@@ -297,7 +308,7 @@ fn main() {
     ctx.step(&format!("updater 接管：目标版本 {}", ctx.args.version));
 
     // 1. 验包（含新 updater）
-    if let Err(e) = util::sha256_file(&PathBuf::from(&ctx.args.new)).and_then(|d| {
+    if let Err(e) = sha256_file_hex(&PathBuf::from(&ctx.args.new)).and_then(|d| {
         if d.eq_ignore_ascii_case(ctx.args.sha.trim()) {
             Ok(())
         } else {
@@ -311,7 +322,7 @@ fn main() {
     }
     ctx.step("新版本文件 SHA 校验通过");
     if !ctx.args.updater_new.is_empty() {
-        let ok = util::sha256_file(&PathBuf::from(&ctx.args.updater_new))
+        let ok = sha256_file_hex(&PathBuf::from(&ctx.args.updater_new))
             .map(|d| d.eq_ignore_ascii_case(ctx.args.updater_sha.trim()))
             .unwrap_or(false);
         if !ok {
