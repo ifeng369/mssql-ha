@@ -65,14 +65,20 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let fp = hex(Sha256::digest(end_entity.as_ref()).as_slice());
+        let leaf_fp = hex(Sha256::digest(end_entity.as_ref()).as_slice());
+        let fp = spki_fingerprint(end_entity.as_ref())
+            .ok_or_else(|| rustls::Error::General("TLS 证书公钥解析失败".into()))?;
         let key = format!("{:?}", server_name);
         let mut pins = self.pins.lock().unwrap();
         match pins.get(&key) {
             Some(prev) if prev.as_str() == fp.as_str() => {}
+            Some(prev) if prev.as_str() == leaf_fp.as_str() => {
+                pins.insert(key, fp);
+                save_pins(&pins);
+            }
             Some(_) => {
                 return Err(rustls::Error::General(format!(
-                    "TLS 证书指纹变化，拒绝连接 {}（如确认节点重装，请删除 {} 后重连）",
+                    "节点公钥指纹变化，拒绝连接 {}（如已移除/重装节点，请更新成员信任后删除 {}）",
                     key,
                     pins_path().display()
                 )));
@@ -114,6 +120,50 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+fn der_tlv(buf: &[u8], pos: &mut usize) -> Option<(u8, usize, usize)> {
+    let tag = *buf.get(*pos)?;
+    *pos += 1;
+    let first = *buf.get(*pos)?;
+    *pos += 1;
+    let len = if first & 0x80 == 0 {
+        first as usize
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 { return None; }
+        let mut v = 0usize;
+        for _ in 0..n {
+            v = (v << 8) | *buf.get(*pos)? as usize;
+            *pos += 1;
+        }
+        v
+    };
+    let val_start = *pos;
+    let end = val_start.checked_add(len)?;
+    if end > buf.len() { return None; }
+    *pos = end;
+    Some((tag, val_start, end))
+}
+
+fn spki_fingerprint(cert_der: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    let (tag, _, cert_end) = der_tlv(cert_der, &mut pos)?;
+    if tag != 0x30 || cert_end != cert_der.len() { return None; }
+    let mut p = 0;
+    let (_, cert_vstart, _) = der_tlv(cert_der, &mut p)?;
+    let mut q = cert_vstart;
+    let (tbs_tag, tbs_vstart, _) = der_tlv(cert_der, &mut q)?;
+    if tbs_tag != 0x30 { return None; }
+    let mut r = tbs_vstart;
+    let first_start = r;
+    let (first_tag, _, _) = der_tlv(cert_der, &mut r)?;
+    if first_tag != 0xa0 { r = first_start; }
+    for _ in 0..5 { der_tlv(cert_der, &mut r)?; }
+    let spki_start = r;
+    let (spki_tag, _, spki_end) = der_tlv(cert_der, &mut r)?;
+    if spki_tag != 0x30 { return None; }
+    Some(hex(Sha256::digest(&cert_der[spki_start..spki_end]).as_slice()))
 }
 
 const PUBLISH_PUBKEY: [u8; 32] = [

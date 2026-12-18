@@ -326,7 +326,7 @@ pub async fn spawn_scheduler(st: Arc<AppState>) {
         }
         if now - last_cleanup >= 86400 {
             last_cleanup = now;
-            match crate::backup::cleanup(&st, 0).await {
+            match crate::backup::cleanup_auto(&st).await {
                 Ok(_) => {}
                 Err(e) => { tracing::warn!("auto backup cleanup failed: {}", e); }
             }

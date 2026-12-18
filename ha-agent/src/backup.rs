@@ -498,6 +498,15 @@ async fn push_backup_to_peers(st: &Arc<AppState>, host: &Path, port: u16, db: &s
 /// 时间无关的旧链清理：保留最后一次完整备份及其后的全部日志，之前的旧完整备份/旧日志直接删除。
 /// 返回被删除的文件名列表。
 pub(crate) fn prune_chain_dir(dir: &Path) -> Vec<String> {
+    prune_chain_dir_impl(dir, None)
+}
+
+/// 把旧链文件移动到回收目录（保留相对文件名）而不是直接删除；移动失败时保留原文件。
+fn prune_chain_dir_move(dir: &Path, trash: &Path) -> Vec<String> {
+    prune_chain_dir_impl(dir, Some(trash))
+}
+
+fn prune_chain_dir_impl(dir: &Path, trash: Option<&Path>) -> Vec<String> {
     let mut fulls: Vec<(String, PathBuf, i64)> = Vec::new();
     let mut logs: Vec<(String, PathBuf, i64)> = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
@@ -518,14 +527,39 @@ pub(crate) fn prune_chain_dir(dir: &Path) -> Vec<String> {
     let full_name = fulls[0].0.clone();
     let full_epoch = fulls[0].2;
     let mut removed = Vec::new();
+    let mut discard = |name: &str, path: &Path| -> bool {
+        if let Some(t) = trash {
+            if fs::create_dir_all(t).is_err() { return false; }
+            fs::rename(path, t.join(name)).is_ok()
+        } else {
+            fs::remove_file(path).is_ok()
+        }
+    };
     for (name, path, _e) in fulls.iter().skip(1) {
         if name == &full_name { continue; }
-        if fs::remove_file(path).is_ok() { removed.push(name.clone()); }
+        if discard(name, path) { removed.push(name.clone()); }
     }
     for (name, path, e) in logs.iter() {
-        if *e < full_epoch && fs::remove_file(path).is_ok() { removed.push(name.clone()); }
+        if *e < full_epoch && discard(name, path) { removed.push(name.clone()); }
     }
     removed
+}
+
+/// 只清理日期早于 keep_days 的回收目录。
+fn purge_trash(st: &AppState, keep_days: i64) -> Vec<String> {
+    let root = st.data_dir.join("backups").join(".trash");
+    let days = keep_days.max(1);
+    let cutoff = (chrono::Local::now() - chrono::Duration::days(days)).format("%Y%m%d").to_string();
+    let mut purged = Vec::new();
+    let Ok(rd) = fs::read_dir(&root) else { return purged };
+    for e in rd.flatten() {
+        if !e.path().is_dir() { continue; }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.len() == 8 && name.chars().all(|c| c.is_ascii_digit()) && name < cutoff {
+            if fs::remove_dir_all(e.path()).is_ok() { purged.push(name); }
+        }
+    }
+    purged
 }
 
 /// 某实例端口/库最新一次同步链完整备份的时间（用于 30 天自动全量判定）。
@@ -535,30 +569,43 @@ pub(crate) fn latest_sync_full_epoch(st: &AppState, port: u16, db: &str) -> Opti
         .and_then(|c| c.fulls.first().map(|x| x.2))
 }
 
-/// 旧链文件清理（与时间无关）：保留每个库最后一次完整备份及其后的全部日志，
-/// 备份之前的旧完整备份与旧日志直接删除。keep_days 参数仅为兼容接口保留，不再按时间判断。
-pub async fn cleanup(st: &Arc<AppState>, _keep_days: i64) -> Result<Value, String> {
+/// 自动清理：只处理被新链取代的旧同步链，不碰手工备份；手工清理延迟删除的回收站在此按 14 天清理。
+pub async fn cleanup_auto(st: &Arc<AppState>) -> Result<Value, String> {
     let mut removed = Vec::new();
-    // 1) 同步链目录 data_dir/sync/p{port}/{db}（完整备份 + 日志链）
     for c in scan_sync_chains(st) {
         removed.extend(prune_chain_dir(&c.dir));
     }
-    // 2) 手工备份目录 data_dir/backups/p{port}/{db}
+    let purged = purge_trash(st, 14);
+    if !removed.is_empty() || !purged.is_empty() {
+        let _ = st.push_log("info", "backup", format!("自动清理旧同步链文件 {} 个，清空回收站目录 {} 个：{}", removed.len(), purged.len(), removed.join(", "))).await;
+    }
+    Ok(json!({ "ok": true, "removed": removed, "purgedTrash": purged }))
+}
+
+/// 手工清理：只处理手工备份目录，旧链文件移入 backups/.trash/YYYYMMDD 隔离，回收站保留 keep_days 天后再删除。
+pub async fn cleanup(st: &Arc<AppState>, keep_days: i64) -> Result<Value, String> {
+    let day = chrono::Local::now().format("%Y%m%d").to_string();
+    let trash_root = st.data_dir.join("backups").join(".trash").join(&day);
+    let mut removed = Vec::new();
+    // 手工备份目录 data_dir/backups/p{port}/{db}
     let broot = st.data_dir.join("backups");
     if let Ok(ports) = fs::read_dir(&broot) {
         for pe in ports.flatten() {
+            if !pe.file_name().to_string_lossy().starts_with('p') { continue; }
             let Ok(dbs) = fs::read_dir(pe.path()) else { continue };
             for de in dbs.flatten() {
                 if !de.path().is_dir() { continue; }
-                removed.extend(prune_chain_dir(&de.path()));
+                let dest = trash_root.join(pe.file_name()).join(de.file_name());
+                removed.extend(prune_chain_dir_move(&de.path(), &dest));
             }
         }
     }
-    if !removed.is_empty() {
-        let _ = st.push_log("info", "backup", format!("清理旧链文件 {} 个：{}", removed.len(), removed.join(", "))).await;
+    let purged = purge_trash(st, keep_days);
+    if !removed.is_empty() || !purged.is_empty() {
+        let _ = st.push_log("info", "backup", format!("手工清理：隔离旧手工备份 {} 个（{} 天后自动删除），清空回收站目录 {} 个：{}", removed.len(), keep_days.max(1), purged.len(), removed.join(", "))).await;
     }
-    Ok(json!({ "ok": true, "removed": removed,
-        "note": "保留最后一次完整备份及其后的全部日志备份，备份之前的旧链文件直接清理" }))
+    Ok(json!({ "ok": true, "removed": removed, "purgedTrash": purged,
+        "note": format!("旧手工备份已移入 backups/.trash/{}，保留 {} 天后自动删除；不触碰当前同步链", day, keep_days.max(1)) }))
 }
 
 #[derive(Clone, Serialize)]

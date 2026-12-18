@@ -62,6 +62,51 @@ pub struct AppState {
     pub auth_fails: std::sync::Mutex<HashMap<String, (u32, Instant)>>,
 }
 
+fn rpc_ver_cmp(a: &str, b: &str) -> i32 {
+    let pa: Vec<u32> = a.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+    let pb: Vec<u32> = b.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let d = pa.get(i).copied().unwrap_or(0) as i64 - pb.get(i).copied().unwrap_or(0) as i64;
+        if d != 0 { return if d > 0 { 1 } else { -1 }; }
+    }
+    0
+}
+
+fn dedup_nodes(nodes: &mut Vec<HaNode>) {
+    let mut kept: Vec<HaNode> = Vec::new();
+    for n in nodes.drain(..) {
+        let key = format!("{}:{}", n.ip, node_port(&n));
+        if let Some(prev) = kept.iter_mut().find(|p| format!("{}:{}", p.ip, node_port(p)) == key) {
+            let cmp = rpc_ver_cmp(&n.agent_version, &prev.agent_version);
+            let better = cmp > 0 || (cmp == 0 && !prev.online && n.online);
+            if better {
+                let old_id = prev.id.clone();
+                *prev = n;
+                if prev.id.is_empty() { prev.id = old_id; }
+            } else if prev.id.is_empty() && !n.id.is_empty() {
+                prev.id = n.id.clone();
+            }
+        } else {
+            kept.push(n);
+        }
+    }
+    *nodes = kept;
+}
+
+fn ensure_unique_node_ids(nodes: &mut [HaNode]) {
+    let mut used = std::collections::HashSet::new();
+    let mut next = nodes.len() + 1;
+    for n in nodes.iter_mut() {
+        if n.id.is_empty() || !used.insert(n.id.clone()) {
+            loop {
+                let cand = format!("n{}", next);
+                next += 1;
+                if used.insert(cand.clone()) { n.id = cand; break; }
+            }
+        }
+    }
+}
+
 impl AppState {
     pub fn new(data_dir: PathBuf, port: u16) -> Arc<Self> {
         let local_key = crate::util::local_key(&data_dir);
@@ -83,11 +128,8 @@ impl AppState {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        // 去重：按 ip+端口，保留首次出现
-        {
-            let mut seen = std::collections::HashSet::new();
-            nodes.retain(|n| seen.insert(format!("{}:{}", n.ip, node_port(n))));
-        }
+        // 去重：按 ip+端口，保留版本最高/在线记录
+        dedup_nodes(&mut nodes);
         if nodes.is_empty() {
             nodes.push(HaNode {
                 id: "n1".into(),
@@ -138,8 +180,7 @@ impl AppState {
                     ..Default::default()
                 });
             }
-            for (i, n) in nodes.iter_mut().enumerate() {
-                n.id = format!("n{}", i + 1);
+            for n in nodes.iter_mut() {
                 if n.ip == local_ip() {
                     n.os = std::env::consts::OS.into();
                 }
@@ -161,18 +202,30 @@ impl AppState {
                 n.agent_port = port;
             }
         }
-        // 去重历史遗留的同设备同实例重复节点，避免幽灵节点扩散
+        // 去重历史遗留的重复节点，保留版本最高记录；保留原有唯一 id 不重排
+        dedup_nodes(&mut nodes);
         {
-            let mut seen = std::collections::HashSet::new();
-            nodes.retain(|n| {
+            let mut kept: Vec<HaNode> = Vec::new();
+            for n in nodes.drain(..) {
                 let key = if !n.instance_key.is_empty() {
                     format!("{}|{}", n.ip, n.instance_key)
                 } else {
-                    format!("{}|{}", n.ip, node_port(n))
+                    format!("{}|{}", n.ip, node_port(&n))
                 };
-                seen.insert(key)
-            });
+                if let Some(prev) = kept.iter_mut().find(|p| {
+                    let pk = if !p.instance_key.is_empty() { format!("{}|{}", p.ip, p.instance_key) } else { format!("{}|{}", p.ip, node_port(p)) };
+                    pk == key
+                }) {
+                    if rpc_ver_cmp(&n.agent_version, &prev.agent_version) > 0 || (rpc_ver_cmp(&n.agent_version, &prev.agent_version) == 0 && !prev.online && n.online) {
+                        let old_id = prev.id.clone();
+                        *prev = n;
+                        if prev.id.is_empty() { prev.id = old_id; }
+                    }
+                } else { kept.push(n); }
+            }
+            nodes = kept;
         }
+        ensure_unique_node_ids(&mut nodes);
         let mut cluster = ClusterStatus {
             cluster_id,
             cluster_name,
@@ -865,6 +918,13 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                 no_quorum_rounds = 0;
             }
             if self_leader && no_quorum_rounds >= 3 {
+                // 先 fencing 数据库，再释放 VIP，避免分区后旧主继续可写
+                let ports = crate::sync::local_ports(&st).await;
+                for p in ports {
+                    if crate::sync::leader_for_port(&st, p).await {
+                        crate::sync::fence(&st, p).await;
+                    }
+                }
                 let _ = crate::net::unbind_vip(&vip);
                 let _ = crate::net::unbind_vip(&vip_ro);
                 let snap = {
@@ -882,7 +942,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                 persist_meta(&st, &snap, &meta);
                 let _ = persist_nodes(&st).await;
                 no_quorum_rounds = 0;
-                let _ = st.push_log("error", "cluster", "本节点与多数派失联（quorum 不足），已放弃主节点身份").await;
+                let _ = st.push_log("error", "cluster", "本节点与多数派失联（quorum 不足），已 fencing 数据库并放弃主节点身份").await;
                 let _ = st.push_log("warn", "vip", format!("quorum 保护：已释放本机读写 VIP {} 与只读 VIP {}", vip, vip_ro)).await;
             }
         }

@@ -522,6 +522,24 @@ pub async fn stop_port(st: &Arc<AppState>, port: Option<u16>) -> SyncState {
     current_at(st, Some(p)).await
 }
 
+/// 失去多数派时立即把本机纳管数据库设为只读并终止写事务，防止旧主继续写入。
+pub async fn fence(st: &Arc<AppState>, port: u16) {
+    let dbs = { let s = state_for(st, port).await; s.databases.clone() };
+    if dbs.is_empty() { return; }
+    let _ = st.push_log("warn", "sync", format!("分区保护：实例端口 {} 数据库 {} 设为 READ_ONLY 并回滚写事务", port, dbs.join(","))).await;
+    for db in &dbs {
+        if !crate::util::valid_db_name(db) { continue; }
+        match sql(st, port, &format!("ALTER DATABASE {} SET READ_ONLY WITH ROLLBACK IMMEDIATE;", ident(db))).await {
+            Ok(_) => {
+                let _ = st.push_log("warn", "sync", format!("分区保护：数据库 {} 已设为只读", db)).await;
+            }
+            Err(e) => {
+                let _ = st.push_log("error", "sync", format!("分区保护：数据库 {} 设为只读失败：{}", db, e)).await;
+            }
+        }
+    }
+}
+
 /// 升主：把某实例所有库从 RESTORE/STANDBY 转为可写，并立即生成新的全量基线
 pub async fn promote(st: &Arc<AppState>, port: u16) {
     let dbs = { let s = state_for(st, port).await; s.databases.clone() };
@@ -532,6 +550,8 @@ pub async fn promote(st: &Arc<AppState>, port: u16) {
     }
     for db in &dbs {
         let r: Result<(), String> = async {
+            sql(st, port, &format!("ALTER DATABASE {} SET READ_WRITE WITH ROLLBACK IMMEDIATE;", ident(db))).await
+                .map_err(|e| format!("设置 READ_WRITE 失败：{}", e))?;
             sql(st, port, &format!("ALTER DATABASE {} SET RECOVERY FULL;", ident(db))).await?;
             let full_name = format!("full_{}.bak", now_ms());
             let p = paths(st, port, db, &full_name).await?;

@@ -246,29 +246,90 @@ pub fn verify_signature(file: &Path, sig_hex: &str) -> Result<bool, String> {
 // 7. TLS：自签证书 + 客户端 TOFU pin
 // ---------------------------------------------------------------------------
 
-/// 读取或首次生成自签证书，返回 (cert_pem, key_pem)。SAN 含回环、主机名、局域网 IP、VIP。
+fn der_tlv(buf: &[u8], pos: &mut usize) -> Option<(u8, usize, usize, usize)> {
+    let start = *pos;
+    let tag = *buf.get(*pos)?;
+    *pos += 1;
+    let first = *buf.get(*pos)?;
+    *pos += 1;
+    let len = if first & 0x80 == 0 {
+        first as usize
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 { return None; }
+        let mut v = 0usize;
+        for _ in 0..n {
+            v = (v << 8) | *buf.get(*pos)? as usize;
+            *pos += 1;
+        }
+        v
+    };
+    let val_start = *pos;
+    let end = val_start.checked_add(len)?;
+    if end > buf.len() { return None; }
+    *pos = end;
+    Some((tag, start, val_start, end))
+}
+
+/// 从 X.509 证书 DER 中提取 SubjectPublicKeyInfo 的完整 DER（含 tag 与长度）。
+fn cert_spki(cert_der: &[u8]) -> Option<&[u8]> {
+    let mut pos = 0;
+    let (tag, _, cert_vstart, cert_end) = der_tlv(cert_der, &mut pos)?;
+    if tag != 0x30 || cert_end != cert_der.len() { return None; }
+    let mut p = cert_vstart;
+    let (tbs_tag, _, tbs_vstart, _) = der_tlv(cert_der, &mut p)?;
+    if tbs_tag != 0x30 { return None; }
+    let mut r = tbs_vstart;
+    let (first_tag, _, _, _) = der_tlv(cert_der, &mut r)?;
+    if first_tag != 0xa0 {
+        r = tbs_vstart;
+    }
+    // serialNumber, signature, issuer, validity, subject
+    for _ in 0..5 { der_tlv(cert_der, &mut r)?; }
+    let (spki_tag, spki_start, _, spki_end) = der_tlv(cert_der, &mut r)?;
+    if spki_tag != 0x30 { return None; }
+    Some(&cert_der[spki_start..spki_end])
+}
+
+fn spki_fingerprint(cert_der: &[u8]) -> Option<String> {
+    let spki = cert_spki(cert_der)?;
+    Some(crate::util::hex_encode(Sha256::digest(spki)))
+}
+
+/// 读取或复用已有私钥自动续签叶证书，返回 (cert_pem, key_pem)。证书基于公钥固定，续签不改变 pin。
 pub fn load_or_create_identity(dir: &Path, mut sans: Vec<String>) -> Result<(String, String), String> {
     let cert_path = dir.join("tls-cert.pem");
     let key_path = dir.join("tls-key.pem");
-    if cert_path.is_file() && key_path.is_file() {
-        let cert_pem = std::fs::read_to_string(&cert_path).map_err(|e| e.to_string())?;
-        let key_pem = std::fs::read_to_string(&key_path).map_err(|e| e.to_string())?;
-        if !cert_pem.is_empty() && !key_pem.is_empty() {
-            return Ok((cert_pem, key_pem));
-        }
-    }
     for s in ["127.0.0.1", "localhost"] {
         if !sans.iter().any(|x| x == s) {
             sans.push(s.to_string());
         }
     }
+    let old_key_pem = std::fs::read_to_string(&key_path).ok().filter(|s| !s.trim().is_empty());
+    let old_cert_pem = std::fs::read_to_string(&cert_path).ok().filter(|s| !s.trim().is_empty());
+    let cert_fresh = std::fs::metadata(&cert_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|age| age.as_secs() < 300 * 24 * 3600)
+        .unwrap_or(false);
+    if let (Some(cert), Some(key)) = (old_cert_pem, old_key_pem.clone()) {
+        if cert_fresh {
+            return Ok((cert, key));
+        }
+    }
+    let key_pair = match old_key_pem.as_deref() {
+        Some(pem) => rcgen::KeyPair::from_pem(pem).map_err(|e| format!("加载已有 TLS 私钥失败：{}", e))?,
+        None => rcgen::KeyPair::generate().map_err(|e| format!("生成密钥失败：{}", e))?,
+    };
     let params = rcgen::CertificateParams::new(sans).map_err(|e| format!("证书参数失败：{}", e))?;
-    let key_pair = rcgen::KeyPair::generate().map_err(|e| format!("生成密钥失败：{}", e))?;
     let cert = params.self_signed(&key_pair).map_err(|e| format!("生成证书失败：{}", e))?;
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
     crate::util::write_atomic(&cert_path, cert_pem.as_bytes()).map_err(|e| format!("write cert failed: {}", e))?;
-    crate::util::write_atomic(&key_path, key_pem.as_bytes()).map_err(|e| format!("write key failed: {}", e))?;
+    if old_key_pem.is_none() {
+        crate::util::write_atomic(&key_path, key_pem.as_bytes()).map_err(|e| format!("write key failed: {}", e))?;
+    }
     Ok((cert_pem, key_pem))
 }
 
@@ -296,13 +357,21 @@ fn trust_pin(
     pins: &mut std::collections::HashMap<String, String>,
     key: &str,
     fp: &str,
+    legacy_fp: &str,
     path: &std::path::Path,
 ) -> Result<bool, String> {
     if let Some(prev) = pins.get(key) {
         if prev == fp {
             return Ok(false);
         }
-        return Err(format!("TLS 证书指纹变化，拒绝连接 {}（如确认节点重装，请删除 {} 后重连）", key, path.display()));
+        if prev == legacy_fp {
+            // 旧版 pin 是叶证书指纹；同私钥续签后自动升级为公钥 SPKI 指纹
+            pins.insert(key.to_string(), fp.to_string());
+            let json = serde_json::to_string_pretty(&*pins).map_err(|e| e.to_string())?;
+            crate::util::write_atomic(path, json.as_bytes())?;
+            return Ok(true);
+        }
+        return Err(format!("节点公钥指纹变化，拒绝连接 {}（如已移除/重装节点，请更新成员信任后删除 {}）", key, path.display()));
     }
     pins.insert(key.to_string(), fp.to_string());
     let json = serde_json::to_string_pretty(&*pins).map_err(|e| e.to_string())?;
@@ -326,11 +395,13 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         _ocsp: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let fp = crate::util::hex_encode(Sha256::digest(end_entity.as_ref()));
+        let leaf_fp = crate::util::hex_encode(Sha256::digest(end_entity.as_ref()));
+        let fp = spki_fingerprint(end_entity.as_ref())
+            .ok_or_else(|| rustls::Error::General("TLS 证书公钥解析失败".into()))?;
         let key = format!("{:?}", server_name);
         let mut pins = self.pins.lock().map_err(|_| rustls::Error::General("pin 锁失败".into()))?;
-        match trust_pin(&mut pins, &key, &fp, &self.path) {
-            Ok(true) => tracing::info!("TLS 首次信任并记录证书指纹：{}", key),
+        match trust_pin(&mut pins, &key, &fp, &leaf_fp, &self.path) {
+            Ok(true) => tracing::info!("TLS 首次信任或升级为公钥指纹：{}", key),
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!("{}", e);
@@ -413,13 +484,32 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mssqlha-pin-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut pins = HashMap::new();
-        assert_eq!(trust_pin(&mut pins, "node", "old", &path).unwrap(), true);
+        assert_eq!(trust_pin(&mut pins, "node", "old", "old-leaf", &path).unwrap(), true);
         assert_eq!(pins.get("node").map(String::as_str), Some("old"));
         assert!(std::fs::read_to_string(&path).unwrap().contains("old"));
-        assert!(trust_pin(&mut pins, "node", "new", &path).is_err());
+        assert!(trust_pin(&mut pins, "node", "new", "new-leaf", &path).is_err());
         assert_eq!(pins.get("node").map(String::as_str), Some("old"));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("new"));
-        assert_eq!(trust_pin(&mut pins, "node", "old", &path).unwrap(), false);
+        assert_eq!(trust_pin(&mut pins, "node", "old", "old-leaf", &path).unwrap(), false);
+        // 旧叶证书指纹可自动升级为公钥 SPKI 指纹
+        assert_eq!(trust_pin(&mut pins, "node", "spki", "old", &path).unwrap(), true);
+        assert_eq!(pins.get("node").map(String::as_str), Some("spki"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn spki_fingerprint_survives_leaf_renewal_with_same_key() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p1 = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        p1.serial_number = Some(1u64.into());
+        let c1 = p1.self_signed(&key).unwrap();
+        let mut p2 = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        p2.serial_number = Some(2u64.into());
+        let c2 = p2.self_signed(&key).unwrap();
+        let leaf1 = crate::util::hex_encode(Sha256::digest(c1.der().as_ref()));
+        let leaf2 = crate::util::hex_encode(Sha256::digest(c2.der().as_ref()));
+        assert_ne!(leaf1, leaf2);
+        assert_eq!(spki_fingerprint(c1.der().as_ref()), spki_fingerprint(c2.der().as_ref()));
+        assert!(spki_fingerprint(c1.der().as_ref()).is_some());
     }
 }
