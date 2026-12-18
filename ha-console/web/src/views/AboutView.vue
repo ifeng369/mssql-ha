@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
@@ -8,12 +8,53 @@ import type { HaNode, UpdateAsset, UpdateCheck, UpdatePlatformAssets } from '@/t
 declare const __APP_VERSION__: string;
 const consoleVersion = __APP_VERSION__;
 
+type ProxyType = 'prefix' | 'http';
+const PROXY_STORAGE_KEY = 'mssqlha.update.proxy.v1';
 const proxy = ref('');
-const proxyType = ref<'prefix' | 'http'>('prefix');
+const proxyType = ref<ProxyType>('prefix');
 const proxyTypeOptions = [
   { label: 'Http代理', value: 'http' },
   { label: '前缀代理', value: 'prefix' },
 ];
+const proxyAddresses: Record<ProxyType, string> = { prefix: '', http: '' };
+
+function saveProxySettings() {
+  try {
+    localStorage.setItem(PROXY_STORAGE_KEY, JSON.stringify({
+      type: proxyType.value,
+      prefix: proxyAddresses.prefix,
+      http: proxyAddresses.http,
+    }));
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
+function loadProxySettings() {
+  try {
+    const raw = localStorage.getItem(PROXY_STORAGE_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw) as { type?: string; prefix?: string; http?: string };
+    if (typeof data.prefix === 'string') proxyAddresses.prefix = data.prefix;
+    if (typeof data.http === 'string') proxyAddresses.http = data.http;
+    if (data.type === 'http' || data.type === 'prefix') proxyType.value = data.type;
+    proxy.value = proxyAddresses[proxyType.value];
+  } catch {
+    /* 忽略损坏的本地配置 */
+  }
+}
+
+loadProxySettings();
+watch(proxy, (value) => {
+  proxyAddresses[proxyType.value] = value;
+  saveProxySettings();
+});
+watch(proxyType, (next, prev) => {
+  if (prev) proxyAddresses[prev] = proxy.value;
+  proxy.value = proxyAddresses[next] || '';
+  proxyAddresses[next] = proxy.value;
+  saveProxySettings();
+});
 const check = ref<UpdateCheck | null>(null);
 const checking = ref(false);
 const consoleBusy = ref(false);
