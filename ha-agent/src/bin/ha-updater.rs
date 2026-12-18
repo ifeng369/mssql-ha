@@ -6,7 +6,6 @@
 #[path = "../util.rs"]
 mod util;
 
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -152,36 +151,38 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// 健康检查：连 127.0.0.1:port 调 app.info，核对 version。std 直写 HTTP，不引 reqwest。
+/// 健康检查：HTTPS 调 127.0.0.1:port 的 app.info，核对 version（agent 端口是 TLS）。
 fn health_ok(port: u16, expect: &str) -> bool {
-    let body = "{\"method\":\"app.info\",\"params\":{}}";
-    let req = format!(
-        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        port,
-        body.len(),
-        body
-    );
-    let addr = format!("127.0.0.1:{}", port);
-    let mut stream = match std::net::TcpStream::connect_timeout(
-        &addr.parse().unwrap(),
-        Duration::from_secs(3),
-    ) {
-        Ok(s) => s,
-        Err(_) => return false,
+    let url = format!("https://127.0.0.1:{}/rpc", port);
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        return false;
     };
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = Vec::with_capacity(4096);
-    if stream.read_to_end(&mut buf).is_err() {
-        return false;
-    }
-    let s = String::from_utf8_lossy(&buf);
-    if expect.is_empty() {
-        return s.contains("200") && s.contains("version");
-    }
-    s.contains(expect)
+    rt.block_on(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(5))
+            .build()
+        else {
+            return false;
+        };
+        let Ok(resp) = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(r#"{"method":"app.info","params":{}}"#)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let Ok(text) = resp.text().await else {
+            return false;
+        };
+        if expect.is_empty() {
+            text.contains("\"version\"")
+        } else {
+            text.contains(expect)
+        }
+    })
 }
 
 fn wait_healthy(port: u16, expect: &str, secs: u64) -> bool {
@@ -207,13 +208,48 @@ fn set_executable(path: &std::path::Path) {
 }
 
 #[cfg(windows)]
-fn start_service(name: &str) -> Result<(), String> {
-    let out = std::process::Command::new("sc.exe").args(["start", name]).output().map_err(|e| format!("sc start failed: {}", e))?;
-    if out.status.success() { Ok(()) } else { Err(format!("sc start failed: {}", String::from_utf8_lossy(&out.stdout).trim())) }
+fn service_bin(exe: &std::path::Path, port: u16, data_dir: &str) -> String {
+    format!("\"{}\" serve --port {} --data-dir \"{}\"", exe.display(), port, data_dir)
+}
+
+#[cfg(windows)]
+fn start_service(name: &str, exe: &std::path::Path, port: u16, data_dir: &str) -> Result<(), String> {
+    let bin = service_bin(exe, port, data_dir);
+    let exists = std::process::Command::new("sc.exe").args(["query", name]).output().map(|o| o.status.success()).unwrap_or(false);
+    let out = if exists {
+        let _ = std::process::Command::new("sc.exe").args(["config", name, "binPath=", &bin, "start=", "auto"]).output();
+        std::process::Command::new("sc.exe").args(["start", name]).output()
+    } else {
+        let out = std::process::Command::new("sc.exe")
+            .args(["create", name, "binPath=", &bin, "start=", "auto", "DisplayName=", "MssqlHA Agent"])
+            .output()
+            .map_err(|e| format!("sc create failed: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("sc create failed: {}", String::from_utf8_lossy(&out.stdout).trim()));
+        }
+        std::process::Command::new("sc.exe").args(["start", name]).output()
+    }
+    .map_err(|e| format!("sc start failed: {}", e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if text.contains("1056") {
+        return Ok(());
+    }
+    // 服务可能仍在 STOP_PENDING，重试 start 等待 SCM 完成旧进程退出
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(500));
+        let out = std::process::Command::new("sc.exe").args(["start", name]).output().map_err(|e| format!("sc start failed: {}", e))?;
+        if out.status.success() { return Ok(()); }
+        let text = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if text.contains("1056") { return Ok(()); }
+    }
+    Err(format!("sc start failed: {}", text.trim()))
 }
 
 #[cfg(not(windows))]
-fn start_service(_name: &str) -> Result<(), String> { Err("service update is only supported on Windows".into()) }
+fn start_service(_name: &str, _exe: &std::path::Path, _port: u16, _data_dir: &str) -> Result<(), String> { Err("service update is only supported on Windows".into()) }
 
 #[cfg(windows)]
 fn stop_service(name: &str) {
@@ -344,17 +380,26 @@ fn main() {
     ctx.step("新版本已就位");
 
     // 5. 拉起 + 健康检查
-    let service_mode = !ctx.args.service_name.is_empty();
+    // Windows 原生 Agent 统一以 MssqlHAAgent 服务运行；即使是旧版或前台进程触发的更新也要补装服务
+    let service_name = if !ctx.args.service_name.is_empty() {
+        ctx.args.service_name.clone()
+    } else if cfg!(windows) {
+        "MssqlHAAgent".to_string()
+    } else {
+        String::new()
+    };
+    let service_mode = !service_name.is_empty();
     let mut child: Option<std::process::Child> = None;
     if service_mode {
-        if let Err(e) = start_service(&ctx.args.service_name) {
+        if let Err(e) = start_service(&service_name, &exe, ctx.args.port, &ctx.args.data_dir) {
             let _ = std::fs::rename(&old, &exe);
-            let m = format!("启动系统服务失败，已恢复旧版本：{}", e);
+            let _ = spawn_agent(&exe, &ctx.args);
+            let m = format!("安装/启动系统服务失败，已恢复旧版本并前台拉起：{}", e);
             ctx.step(&m);
             ctx.finish(false, &m);
             return;
         }
-        ctx.step("新版本系统服务已启动，等待健康检查");
+        ctx.step("新版本系统服务已安装并启动，等待健康检查");
     } else {
         match spawn_agent(&exe, &ctx.args) {
             Ok(c) => { child = Some(c); ctx.step("新版本已拉起，等待健康检查"); }
@@ -385,9 +430,14 @@ fn main() {
         ctx.finish(true, &m);
     } else {
         if let Some(ref mut c) = child { let _ = c.kill(); }
-        if service_mode { stop_service(&ctx.args.service_name); }
+        if service_mode { stop_service(&service_name); }
         let _ = std::fs::rename(&old, &exe);
-        if service_mode { let _ = start_service(&ctx.args.service_name); } else { let _ = spawn_agent(&exe, &ctx.args); }
+        if service_mode {
+            if let Err(e) = start_service(&service_name, &exe, ctx.args.port, &ctx.args.data_dir) {
+                ctx.step(&format!("回滚后启动系统服务失败：{}", e));
+                let _ = spawn_agent(&exe, &ctx.args);
+            }
+        } else { let _ = spawn_agent(&exe, &ctx.args); }
         let m = "新版本 60s 未通过健康检查，已回滚旧版本并重启".to_string();
         ctx.step(&m);
         ctx.finish(false, &m);
