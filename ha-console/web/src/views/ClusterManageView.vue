@@ -442,7 +442,6 @@ const nodeCols = [
   { colKey: 'os', title: '系统' },
   { colKey: 'role', title: '角色' },
   { colKey: 'health', title: '状态' },
-  { colKey: 'sync', title: '同步' },
   { colKey: 'lagMs', title: '延迟' },
 ];
 
@@ -994,22 +993,51 @@ function instanceRole(inst: DbInstance): string {
   const n = (state.cluster?.nodes ?? []).find((x) => x.ip === inst.ip && nodePort(x) === inst.hostPort);
   return n?.role || 'secondary';
 }
+/** 已登记实例：即使 agent 离线/实例已不在也要显示，否则残留节点无法移除 */
+function registeredInstances(node: HaNode | null): DbInstance[] {
+  if (!node) return [];
+  return (state.cluster?.nodes ?? [])
+    .filter((n) => n.ip === node.ip)
+    .map((n) => {
+      const p = nodePort(n) || 0;
+      return {
+        id: `registered:${n.ip}:${p}`,
+        ip: n.ip,
+        hostPort: p,
+        dbPort: p,
+        kind: n.mssql?.some((c) => c.container === 'podman') ? 'podman' : n.mssql?.some((c) => c.container) ? 'docker' : 'native',
+        name: n.instanceKey || n.hostname || n.mssqlVersion || '已登记实例',
+        instanceKey: n.instanceKey || '',
+        running: n.dbRunning !== false,
+        joined: true,
+        selectable: false,
+      } as DbInstance;
+    })
+    .filter((x) => x.hostPort > 0);
+}
+function mergeDetailInstances(discovered: DbInstance[]): DbInstance[] {
+  const node = selectedNode.value;
+  const registered = registeredInstances(node);
+  const seen = new Set(registered.map((x) => `${x.ip}:${x.hostPort}`));
+  return [...registered, ...discovered.filter((x) => !seen.has(`${x.ip}:${x.hostPort}`))];
+}
 async function loadDetailInstances() {
   const node = selectedNode.value;
-  detailInstances.value = [];
-  if (!node || node.online === false) { detailLoading.value = false; return; }
+  detailInstances.value = mergeDetailInstances([]);
+  if (!node) { detailLoading.value = false; return; }
   detailLoading.value = true;
   try {
-    await api.setTarget(nodeTarget(node));
-    const info = await api.info().catch(() => null);
-    detailAgentInfo.value = info;
-    const r = await api.dbInstances();
-    detailInstances.value = r.instances ?? [];
+    if (node.online !== false) {
+      await api.setTarget(nodeTarget(node));
+      const info = await api.info().catch(() => null);
+      detailAgentInfo.value = info;
+      const r = await api.dbInstances();
+      detailInstances.value = mergeDetailInstances(r.instances ?? []);
+    }
   } catch (e) {
-    detailInstances.value = [];
     const msg = e instanceof Error ? e.message : String(e);
     if (msg.includes('未知方法') || msg.toLowerCase().includes('unknown method')) {
-      MessagePlugin.info('该节点 agent 版本过旧，无法列出数据库实例，请先升级 agent');
+      MessagePlugin.info('该节点 agent 版本过旧，无法列出新增实例；已登记实例仍可移除');
     } else {
       MessagePlugin.error(msg);
     }
@@ -1018,34 +1046,40 @@ async function loadDetailInstances() {
   }
 }
 function openNodeDetail() {
-  detailInstances.value = [];
+  detailInstances.value = mergeDetailInstances([]);
   detailAgentInfo.value = null;
   showDetail.value = true;
-  if (selectedNode.value?.online === false) return;
   void loadDetailInstances();
 }
+const removeTarget = ref<{ ip: string; port?: number } | null>(null);
 function askRemoveInstance(row: DbInstance) {
   selectedKeys.value = [`${row.ip}:${row.hostPort}`];
+  removeTarget.value = { ip: row.ip, port: row.hostPort || undefined };
   showRemove.value = true;
 }
 
 async function removeNode() {
-  const node = selectedNode.value;
+  const node = removeTarget.value
+    ? { ip: removeTarget.value.ip, port: removeTarget.value.port || 0 }
+    : selectedNode.value
+      ? { ip: selectedNode.value.ip, port: nodePort(selectedNode.value) }
+      : null;
   if (!node) return;
   busy.value = true;
   try {
     try {
-      await api.setTarget(nodeTarget(node));
-      state.cluster = await api.removeNode(node.ip, nodePort(node) || undefined);
+      await api.setTarget(ipTarget(node.ip));
+      state.cluster = await api.removeNode(node.ip, node.port || undefined);
     } catch (e) {
       // 节点不在代理端（如仅前端额外实例），仍从本地视图移除
     }
     if (state.cluster?.nodes) {
-      state.cluster.nodes = state.cluster.nodes.filter((n) => !(n.ip === node.ip && nodePort(n) === nodePort(node)));
+      state.cluster.nodes = state.cluster.nodes.filter((n) => !(n.ip === node.ip && (node.port === 0 || nodePort(n) === node.port)));
     }
     selectedKeys.value = [];
+    removeTarget.value = null;
     showDetail.value = false;
-    MessagePlugin.success(`已移除节点 ${node.ip}:${nodePort(node)}`);
+    MessagePlugin.success(`已移除节点 ${node.ip}${node.port ? `:${node.port}` : ''}`);
     await refresh();
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
@@ -1133,7 +1167,6 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
           <template #port="{ row }"><span style="font-size:12px">{{ nodePort(row) || '-' }}</span></template>
           <template #os="{ row }"><span style="font-size:11px">{{ osDisplay(row.os, row) }}</span></template>
           <template #role="{ row }"><t-tag size="small" variant="outline" :theme="row.role==='primary'?'primary':'default'">{{ roleLabel(row.role) }}</t-tag></template>
-          <template #sync="{ row }"><span style="font-size:11px;color:#666" :title="`${syncChannelLabel(row.syncChannel)}${row.syncDb ? ' · ' + row.syncDb : ''}`"><t-tag size="small" variant="outline" :theme="syncStateTheme(row.online === false ? '' : row.syncState)">{{ syncStateLabel(row) }}</t-tag></span></template>
           <template #health="{ row }">
             <t-tag size="small" variant="outline" :theme="healthTheme[health(row)]" :title="row.mssqlCheckedAt ? `最近验证：${row.mssqlCheckedAt}` : ''">{{ healthText[health(row)] }}</t-tag>
           </template>
