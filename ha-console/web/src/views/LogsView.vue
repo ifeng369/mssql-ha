@@ -91,6 +91,11 @@ function resetAndRefresh() {
     void refreshLogs();
   }, 250);
 }
+function searchLogs() {
+  if (filterTimer) window.clearTimeout(filterTimer);
+  page.value = 1;
+  void refreshLogs();
+}
 function goPage(p: number) {
   const target = Math.min(Math.max(1, p), Math.max(1, totalPages.value));
   if (target === page.value) return;
@@ -102,7 +107,7 @@ function changePageSize() {
   void refreshLogs();
 }
 
-watch([category, level, keyword], resetAndRefresh);
+watch([category, level], resetAndRefresh);
 onMounted(() => {
   void refreshLogs();
   timer = window.setInterval(() => { void refreshLogs(true); }, 3000);
@@ -117,14 +122,13 @@ onUnmounted(() => {
   <div class="card logs-card">
     <div class="logs-head">
       <span class="card-title">运行日志</span>
-      <span class="logs-count">共 {{ total }} 条，第 {{ page }} / {{ totalPages }} 页</span>
-      <t-button size="small" variant="outline" :loading="loadingLogs" @click="refreshLogs()" style="margin-left:auto">刷新日志</t-button>
     </div>
     <div class="logs-toolbar">
       <t-select v-model="category" size="small" :options="categoryOptions" placeholder="全部分类" style="width:140px" />
       <t-select v-model="level" size="small" :options="levelOptions" placeholder="全部级别" style="width:110px" />
-      <t-input v-model="keyword" size="small" type="search" placeholder="搜索关键字…" style="width:180px" />
-      <t-select v-model="pageSize" size="small" :options="pageSizeOptions" placeholder="每页条数" style="width:110px" @change="changePageSize" />
+      <t-input v-model="keyword" size="small" type="search" placeholder="搜索关键字…" style="width:180px" @enter="searchLogs" />
+      <t-button size="small" variant="outline" :loading="loadingLogs" @click="searchLogs">搜索</t-button>
+      <t-button size="small" variant="outline" :loading="loadingLogs" @click="refreshLogs()">刷新日志</t-button>
     </div>
     <div class="logs-body">
       <div v-for="(l, i) in logs" :key="`${page}-${i}`" :class="rowClass(l)">
@@ -141,6 +145,7 @@ onUnmounted(() => {
       <span class="pager-info">第 {{ page }} / {{ totalPages }} 页（共 {{ total }} 条）</span>
       <t-button size="small" variant="outline" :disabled="page >= totalPages" @click="goPage(page + 1)">下一页</t-button>
       <t-button size="small" variant="outline" :disabled="page >= totalPages" @click="goPage(totalPages)">末页</t-button>
+      <t-select v-model="pageSize" class="pager-size" size="small" :options="pageSizeOptions" placeholder="每页条数" @change="changePageSize" />
     </div>
   </div>
 </template>
@@ -149,7 +154,7 @@ onUnmounted(() => {
 .card-title{font-size:15px;font-weight:600}
 .logs-card{height:100%;display:flex;flex-direction:column;overflow:hidden}
 .logs-head{display:flex;align-items:center;gap:10px}
-.logs-count{font-size:12px;color:#9097a6}
+.pager-size{width:110px}
 .logs-toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .logs-body{margin-top:10px;flex:1;min-height:0;overflow:auto;font-size:12px;line-height:1.7;border:1px solid #eef0f4;border-radius:8px;background:#fbfcfe;padding:4px 10px}
 .log-row{display:flex;gap:8px;align-items:flex-start;padding:4px 0;border-bottom:1px dashed #eef0f4}
