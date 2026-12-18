@@ -140,20 +140,6 @@ mod imp {
         adapters().into_iter().find(|a| a.ip_count > 0)
     }
 
-    fn unicast_has(vip: Ipv4Addr) -> bool {
-        unsafe {
-            let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
-            let ret = GetUnicastIpAddressTable(AF_INET, &mut table);
-            if ret.0 != 0 || table.is_null() { return false; }
-            let n = (*table).NumEntries as usize;
-            let rows = std::slice::from_raw_parts(
-                std::ptr::addr_of!((*table).Table) as *const MIB_UNICASTIPADDRESS_ROW, n);
-            let found = rows.iter().any(|r| Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()) == vip);
-            FreeMibTable(table as *const core::ffi::c_void);
-            found
-        }
-    }
-
     fn vip_exists_preferred(vip: Ipv4Addr, if_index: u32) -> bool {
         unsafe {
             let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
@@ -175,8 +161,12 @@ mod imp {
     fn api_bind_vip(vip: &str, mask: &str) -> Result<String, String> {
         let vip_ip: Ipv4Addr = vip.trim().parse().map_err(|_| "VIP 不是合法 IPv4".to_string())?;
         if vip_ip.is_loopback() || vip_ip.is_broadcast() { return Err("VIP 不能是回环或广播地址".into()); }
-        let Some(ad) = adapter_for_primary() else { return Err("无法找到承载主地址的网卡".into()); };
-        if unicast_has(vip_ip) { return Ok(format!("VIP {} 已存在", vip_ip)); }
+        let Some(ad) = adapter_for_primary() else { return Err("无法找到本机主 IP 所在接口".into()); };
+        if vip_exists_preferred(vip_ip, ad.if_index) {
+            return Ok(format!("VIP {} 已绑定在接口 {}", vip_ip, ad.if_index));
+        }
+        // 清理残留的非 Preferred/其它接口同地址项，避免误判“已存在”却不生效
+        let _ = api_unbind_vip(vip);
         let prefix = mask_to_prefix(mask);
         let mut row = MIB_UNICASTIPADDRESS_ROW::default();
         unsafe { InitializeUnicastIpAddressEntry(&mut row); }
@@ -193,8 +183,12 @@ mod imp {
         row.PreferredLifetime = u32::MAX;
         row.SkipAsSource = true;
         row.DadState = IpDadStatePreferred;
-        let ret = unsafe { CreateUnicastIpAddressEntry(&row) };
-        if ret.0 != 0 && ret != ERROR_OBJECT_ALREADY_EXISTS {
+        let mut ret = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if ret == ERROR_OBJECT_ALREADY_EXISTS {
+            let _ = api_unbind_vip(vip);
+            ret = unsafe { CreateUnicastIpAddressEntry(&row) };
+        }
+        if ret.0 != 0 {
             return Err(format!("CreateUnicastIpAddressEntry 失败：Win32 错误 {}", ret.0));
         }
         for _ in 0..30 {
@@ -203,7 +197,7 @@ mod imp {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        Err(format!("VIP {} 已添加但未进入 Preferred 状态", vip_ip))
+        Err(format!("VIP {} 未绑定到接口或未进入 Preferred 状态", vip_ip))
     }
 
     fn api_unbind_vip(vip: &str) -> Result<String, String> {
