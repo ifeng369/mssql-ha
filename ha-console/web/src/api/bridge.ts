@@ -111,6 +111,18 @@ export const api = {
   backupCatalog: () => call<{ files: BackupFile[]; sources: any[] }>('backup.catalog'),
   download: (name: string, db?: string, port?: number, offset?: number, len?: number) =>
     call<{ name: string; size: number; total: number; sha256: string; base64: string; eof: boolean }>('backup.download', { name, ...(db ? { db } : {}), ...(port ? { port } : {}), ...(offset != null ? { offset } : {}), ...(len != null ? { len } : {}) }, 120000),
+  downloadSaveStart: (name: string) => {
+    if (!isNative) return Promise.resolve({ id: 0, path: '' });
+    return invoke<{ id: number; path: string }>('backup_save_start', { name });
+  },
+  downloadSaveChunk: (id: number, base64: string) => {
+    if (!isNative) return Promise.resolve();
+    return invoke<void>('backup_save_chunk', { id, base64 });
+  },
+  downloadSaveFinish: (id: number, ok: boolean) => {
+    if (!isNative) return Promise.resolve('');
+    return invoke<string>('backup_save_finish', { id, ok });
+  },
   deleteBackup: (name: string, db?: string, port?: number) =>
     call<{ ok: boolean; name: string }>('backup.delete', { name, ...(db ? { db } : {}), ...(port ? { port } : {}) }),
   backupRun: (port: number, db: string, kind = 'FULL') =>

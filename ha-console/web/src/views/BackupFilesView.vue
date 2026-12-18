@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
-import { api } from '@/api/bridge';
+import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
 import TablePager from '@/components/TablePager.vue';
 import type { BackupFile } from '@/types';
@@ -227,8 +227,17 @@ async function doRestore() {
   finally { restoring.value = false; }
 }
 
+function b64DecodedLen(s: string) {
+  if (!s) return 0;
+  let pad = 0;
+  if (s.endsWith('==')) pad = 2;
+  else if (s.endsWith('=')) pad = 1;
+  return Math.max(0, Math.floor((s.length * 3) / 4) - pad);
+}
+
 async function download(row: BackupFile) {
   busy.value = `dl:${row.name}`;
+  let saveId: number | null = null;
   try {
     const chunks: Uint8Array[] = [];
     let offset = 0;
@@ -236,26 +245,42 @@ async function download(row: BackupFile) {
     for (;;) {
       const r = await api.download(row.name, row.db, row.port, offset, 1 << 20);
       name = r.name || name;
-      const bin = atob(r.base64 || '');
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      if (bytes.length) chunks.push(bytes);
-      offset += bytes.length;
+      const b64 = r.base64 || '';
+      if (isNative) {
+        if (saveId == null) saveId = (await api.downloadSaveStart(name)).id;
+        if (b64) await api.downloadSaveChunk(saveId, b64);
+      } else {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        if (bytes.length) chunks.push(bytes);
+      }
+      const len = b64DecodedLen(b64);
+      offset += len;
       // 旧版 Agent 一次返回整文件且不带 eof；只有新版明确返回 eof=false 才继续分片
-      if (r.eof !== false || bytes.length === 0) break;
+      if (r.eof !== false || len === 0) break;
       if (typeof r.total === 'number' && r.total > 0 && offset >= r.total) break;
     }
-    const url = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'application/octet-stream' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    MessagePlugin.success(`已下载 ${name}`);
-  } catch (e) { MessagePlugin.error(e instanceof Error ? e.message : String(e)); }
-  finally { busy.value = ''; }
+    if (isNative) {
+      if (saveId == null) saveId = (await api.downloadSaveStart(name)).id;
+      const path = await api.downloadSaveFinish(saveId, true);
+      saveId = null;
+      MessagePlugin.success(`已保存到 ${path}`);
+    } else {
+      const url = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      MessagePlugin.success(`已下载 ${name}`);
+    }
+  } catch (e) {
+    if (saveId != null) { try { await api.downloadSaveFinish(saveId, false); } catch { /* 忽略清理失败 */ } }
+    MessagePlugin.error(e instanceof Error ? e.message : String(e));
+  } finally { busy.value = ''; }
 }
 onMounted(() => { void refresh(); void loadHistory(); });
 </script>

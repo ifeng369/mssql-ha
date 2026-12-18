@@ -970,6 +970,72 @@ async fn scan_joinable(cluster_id: String) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+struct BackupDownloads(Mutex<std::collections::HashMap<u64, (std::fs::File, std::path::PathBuf)>>);
+static NEXT_DOWNLOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn sanitize_download_name(name: &str) -> String {
+    let base = std::path::Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let cleaned: String = base.chars()
+        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() { "backup.bin".into() } else { cleaned.chars().take(160).collect() }
+}
+
+fn unique_download_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !first.exists() { return first; }
+    let p = std::path::Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("backup");
+    let ext = p.extension().and_then(|s| s.to_str());
+    for i in 1..10_000u32 {
+        let candidate = match ext {
+            Some(e) => dir.join(format!("{}({}).{}", stem, i, e)),
+            None => dir.join(format!("{}({})", stem, i)),
+        };
+        if !candidate.exists() { return candidate; }
+    }
+    dir.join(format!("{}_{}", stem, chrono_now().replace([':', ' ', '-'], "")))
+}
+
+#[tauri::command]
+fn backup_save_start(app: tauri::AppHandle, state: tauri::State<BackupDownloads>, name: String) -> Result<Value, String> {
+    let dir = app.path().download_dir().unwrap_or_else(|_| {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|| std::env::temp_dir())
+    });
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    let path = unique_download_path(&dir, &sanitize_download_name(&name));
+    let file = std::fs::File::create(&path).map_err(|e| format!("创建下载文件失败：{e}"))?;
+    let id = NEXT_DOWNLOAD_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state.0.lock().map_err(|_| "state locked".to_string())?.insert(id, (file, path.clone()));
+    Ok(serde_json::json!({ "id": id, "path": path.to_string_lossy() }))
+}
+
+#[tauri::command]
+fn backup_save_chunk(state: tauri::State<BackupDownloads>, id: u64, base64: String) -> Result<(), String> {
+    use base64::Engine as _;
+    use std::io::Write;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&base64).map_err(|e| format!("分片解码失败：{e}"))?;
+    let mut map = state.0.lock().map_err(|_| "state locked".to_string())?;
+    let (file, _) = map.get_mut(&id).ok_or_else(|| "下载任务不存在".to_string())?;
+    file.write_all(&bytes).map_err(|e| format!("写入下载文件失败：{e}"))
+}
+
+#[tauri::command]
+fn backup_save_finish(state: tauri::State<BackupDownloads>, id: u64, ok: bool) -> Result<String, String> {
+    let Some((file, path)) = state.0.lock().map_err(|_| "state locked".to_string())?.remove(&id) else {
+        return Err("下载任务不存在".into());
+    };
+    drop(file);
+    if !ok {
+        let _ = std::fs::remove_file(&path);
+        return Err("下载已取消".into());
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -981,7 +1047,8 @@ pub fn run() {
         }))
         .manage(AgentTarget(Mutex::new(String::new())))
         .manage(AgentToken(Mutex::new(String::new())))
-        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, scan_clusters, scan_joinable, update_check, update_console, update_fetch, update_read_local, window_minimize, window_close])
+        .manage(BackupDownloads(Mutex::new(std::collections::HashMap::new())))
+        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, scan_clusters, scan_joinable, update_check, update_console, update_fetch, update_read_local, backup_save_start, backup_save_chunk, backup_save_finish, window_minimize, window_close])
         .run(tauri::generate_context!())
         .expect("tauri run failed");
 }
