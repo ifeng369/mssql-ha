@@ -120,16 +120,14 @@ onUnmounted(() => {
 
 <template>
   <div class="card logs-card">
-    <div class="logs-head">
-      <span class="card-title">运行日志</span>
-    </div>
     <div class="logs-toolbar">
       <t-select v-model="category" size="small" :options="categoryOptions" placeholder="全部分类" style="width:140px" />
       <t-select v-model="level" size="small" :options="levelOptions" placeholder="全部级别" style="width:110px" />
       <t-input v-model="keyword" size="small" type="search" placeholder="搜索关键字…" style="width:180px" @enter="searchLogs" />
-      <t-button size="small" variant="outline" :loading="loadingLogs" @click="searchLogs">搜索</t-button>
-      <t-button size="small" variant="outline" :loading="loadingLogs" @click="refreshLogs()">刷新日志</t-button>
+      <t-button size="small" theme="primary" variant="outline" @click="searchLogs">搜索</t-button>
+      <t-button size="small" variant="outline" style="margin-left:auto" @click="refreshLogs()">刷新日志</t-button>
     </div>
+    <t-loading class="logs-wrap" :loading="loadingLogs" size="small">
     <div class="logs-body">
       <div v-for="(l, i) in logs" :key="`${page}-${i}`" :class="rowClass(l)">
         <span class="t">{{ l.time || '—' }}</span>
@@ -139,6 +137,7 @@ onUnmounted(() => {
       </div>
       <div v-if="!logs.length" class="empty">暂无日志</div>
     </div>
+    </t-loading>
     <div class="pager">
       <t-button size="small" variant="outline" :disabled="page <= 1" @click="goPage(1)">首页</t-button>
       <t-button size="small" variant="outline" :disabled="page <= 1" @click="goPage(page - 1)">上一页</t-button>
@@ -151,12 +150,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.card-title{font-size:15px;font-weight:600}
 .logs-card{height:100%;display:flex;flex-direction:column;overflow:hidden}
-.logs-head{display:flex;align-items:center;gap:10px}
+.logs-toolbar{display:flex;gap:8px;flex-wrap:wrap}
 .pager-size{width:110px}
-.logs-toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-.logs-body{margin-top:10px;flex:1;min-height:0;overflow:auto;font-size:12px;line-height:1.7;border:1px solid #eef0f4;border-radius:8px;background:#fbfcfe;padding:4px 10px}
+.logs-wrap{flex:1;min-height:0;display:flex;flex-direction:column;margin-top:10px}
+.logs-body{flex:1;min-height:0;overflow:auto;font-size:12px;line-height:1.7;border:1px solid #eef0f4;border-radius:8px;background:#fbfcfe;padding:4px 10px}
 .log-row{display:flex;gap:8px;align-items:flex-start;padding:4px 0;border-bottom:1px dashed #eef0f4}
 .log-row:last-child{border-bottom:none}
 .t{color:#9aa3b2;white-space:nowrap;font-variant-numeric:tabular-nums}
