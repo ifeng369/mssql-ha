@@ -110,7 +110,7 @@ impl AppState {
                 n.hostname = hostname.clone();
                 n.ip = self_ip;
                 n.agent_version = env!("CARGO_PKG_VERSION").into();
-                n.os = crate::mssql::runtime_os_label();
+                n.os = std::env::consts::OS.into();
                 n.online = true;
                 nodes.insert(0, n);
             } else {
@@ -118,7 +118,7 @@ impl AppState {
                     id: "n1".into(),
                     hostname,
                     ip: self_ip,
-                    os: crate::mssql::runtime_os_label(),
+                    os: std::env::consts::OS.into(),
                     agent_version: env!("CARGO_PKG_VERSION").into(),
                     mssql_version: String::new(),
                     mssql_deployed: false,
@@ -136,7 +136,7 @@ impl AppState {
             for (i, n) in nodes.iter_mut().enumerate() {
                 n.id = format!("n{}", i + 1);
                 if n.ip == local_ip() {
-                    n.os = crate::mssql::runtime_os_label();
+                    n.os = std::env::consts::OS.into();
                 }
             }
         }
@@ -1269,7 +1269,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 let me = local_ip();
                 for n in c.nodes.iter_mut() {
                     if n.ip == me && (n.agent_port == 0 || n.agent_port == st.port) {
-                        n.os = crate::mssql::runtime_os_label();
+                        n.os = std::env::consts::OS.into();
                         n.device_id = st.device_id.clone();
                         n.agent_port = st.port;
                     }
@@ -1570,7 +1570,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                     while taken.contains(&format!("n{}", k)) { k += 1; }
                     let new_key = ikey.clone();
                     let mut tmpl = c.nodes.first().cloned().unwrap_or_else(|| HaNode {
-                        id: format!("n{}", k), hostname: String::new(), ip: local_ip(), os: crate::mssql::runtime_os_label(),
+                        id: format!("n{}", k), hostname: String::new(), ip: local_ip(), os: std::env::consts::OS.into(),
                         agent_version: env!("CARGO_PKG_VERSION").into(), mssql_version: String::new(), mssql_deployed: false,
                         mssql: vec![], db_running: true, mssql_checked_at: String::new(), phase: Phase::Paired,
                         role: Role::Secondary, lag_ms: 0, online: true, is_leader: false, ..Default::default()
@@ -1813,7 +1813,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                         id: format!("n{}", k),
                         hostname: String::new(),
                         ip: me_ip.clone(),
-                        os: crate::mssql::runtime_os_label(),
+                        os: std::env::consts::OS.into(),
                         agent_version: env!("CARGO_PKG_VERSION").into(),
                         mssql_version: String::new(),
                         mssql_deployed: false,

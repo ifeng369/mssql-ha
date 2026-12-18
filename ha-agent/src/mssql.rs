@@ -714,12 +714,3 @@ pub async fn list_db_instances() -> Vec<crate::model::DbInstance> {
     out
 }
 
-pub fn runtime_os_label() -> String {
-    let mode = std::env::var("MSSQL_INSTALL_MODE").unwrap_or_default().to_lowercase();
-    let rt = std::env::var("MSSQL_CONTAINER_RUNTIME").unwrap_or_else(|_| "docker".into()).to_lowercase();
-    if mode == "podman" || mode == "docker" || mode == "container" {
-        if rt == "podman" { "podman".into() } else if rt == "docker" { "docker".into() } else { rt }
-    } else {
-        std::env::consts::OS.into()
-    }
-}

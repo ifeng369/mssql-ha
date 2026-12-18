@@ -126,6 +126,11 @@ const agentNeedsUpdate = computed(() => {
   return c.hasUpdate || nodes.value.some((n) => n.online && needUpdate(n));
 });
 const hasAnyUpdate = computed(() => consoleNeedsUpdate.value || agentNeedsUpdate.value);
+const agentCurrentVersion = computed(() => {
+  const versions = [...new Set(nodes.value.filter((n) => n.online && n.agentVersion).map((n) => n.agentVersion))].sort(verCmp);
+  if (versions.length) return versions.map((v) => `v${v}`).join(' / ');
+  return check.value?.current ? `v${check.value.current}` : '-';
+});
 
 async function doCheck() {
   if (checking.value) return;
@@ -318,7 +323,7 @@ async function updateAgents() {
 
       <div v-if="agentNeedsUpdate" class="update-item">
         <div class="update-info">
-          <div class="update-name">agent端</div>
+          <div class="update-name">agent端 <span style="margin-left: 8px; font-size: 12px; font-weight: 400; color: #4e5969">当前 {{ agentCurrentVersion }}</span></div>
           <div class="muted">先将 Windows/Linux 对应平台的 agent 与 updater 更新包下载到本机，再分发给所有在线原生 agent 节点执行更新</div>
         </div>
         <t-button theme="primary" :loading="agentBusy" :disabled="consoleBusy" @click="updateAgents">
