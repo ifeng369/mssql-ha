@@ -76,7 +76,7 @@ const nodes = computed<HaNode[]>(() => {
   const byIp = new Map<string, HaNode>();
   for (const n of list) {
     const prev = byIp.get(n.ip);
-    if (!prev || (n.agentVersion || '') > (prev.agentVersion || '') || (!prev.online && n.online)) byIp.set(n.ip, n);
+    if (!prev || verCmp(n.agentVersion || '0.0.0', prev.agentVersion || '0.0.0') > 0 || (!prev.online && n.online)) byIp.set(n.ip, n);
   }
   return [...byIp.values()];
 });
@@ -200,6 +200,7 @@ interface PreparedPlatform {
 async function updateAgents() {
   if (agentBusy.value || !check.value) return;
   const latest = check.value.latest;
+  try { state.cluster = await api.status(); } catch { /* 离线时沿用当前状态 */ }
   const targets = nodes.value.filter((n) => n.online);
   if (!targets.length) {
     MessagePlugin.warning('没有在线的 agent 节点');

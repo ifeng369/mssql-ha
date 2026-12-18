@@ -5,6 +5,25 @@ use serde_json::Value;
 use std::sync::Mutex;
 use tauri::Manager;
 
+fn rpc_error_message(v: &Value) -> Option<String> {
+    let obj = v.as_object()?;
+    if obj.len() != 1 { return None; }
+    obj.get("error").and_then(|e| e.as_str()).map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod rpc_tests {
+    use super::*;
+    #[test]
+    fn only_single_error_field_is_rpc_error() {
+        assert_eq!(rpc_error_message(&serde_json::json!({"error":"未授权"})), Some("未授权".into()));
+        assert_eq!(rpc_error_message(&serde_json::json!({
+            "current": "0.1.10", "phase": "downloading", "received": 15, "total": 15, "file": "x", "error": ""
+        })), None);
+        assert_eq!(rpc_error_message(&serde_json::json!({"current":"0.1.10","error":"upload failed"})), None);
+    }
+}
+
 // 当前管理的 agent 目标（控制台入口选定后切换；控制端与 agent 独立部署，启动时无默认目标）
 struct AgentTarget(Mutex<String>);
 // 当前集群 RPC token（cluster.auth 成功后写入，随所有 RPC 以 Bearer 发送）
@@ -74,8 +93,9 @@ async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Optio
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-        return Err(err.to_string());
+    // 仅单字段 {"error": "..."} 才是 RPC 错误包；业务结果（如 app.update.status）自身也可能含 error 字段
+    if let Some(err) = rpc_error_message(&v) {
+        return Err(err);
     }
     // cluster.auth 成功后保存 token，供后续所有 RPC 使用
     if method == "cluster.auth" && v.get("ok") == Some(&serde_json::json!(true)) {
