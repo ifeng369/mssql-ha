@@ -334,7 +334,7 @@ async function updateAgents() {
         <t-input
           v-model="proxy"
           class="proxy-input"
-          placeholder="代理地址（可选，如 https://127.0.0.1:7890 或 https://ghproxy.net/）"
+          placeholder="代理地址（可选，如 http://127.0.0.1:7890 或 https://ghproxy.net/）"
           clearable
           :disabled="checking"
           @enter="doCheck()"

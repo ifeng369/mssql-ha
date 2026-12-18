@@ -22,6 +22,15 @@ mod rpc_tests {
         })), None);
         assert_eq!(rpc_error_message(&serde_json::json!({"current":"0.1.10","error":"upload failed"})), None);
     }
+    #[test]
+    fn proxy_modes_support_http_proxy_and_https_prefix() {
+        assert!(update_http_client(Some("http://127.0.0.1:7897"), Some("http"), 5).is_ok());
+        assert!(update_http_client(Some("https://127.0.0.1:7897"), Some("http"), 5).is_ok());
+        assert!(update_http_client(Some("ftp://127.0.0.1"), Some("http"), 5).is_err());
+        assert_eq!(proxied_url("https://g/x", "https://p/").unwrap(), "https://p/https://g/x");
+        assert!(proxied_url("https://g/x", "http://p/").is_err());
+        assert!(proxied_url("http://g/x", "https://p/").is_err());
+    }
 }
 
 // 当前管理的 agent 目标（控制台入口选定后切换；控制端与 agent 独立部署，启动时无默认目标）
@@ -158,13 +167,170 @@ fn update_http_client(proxy: Option<&str>, proxy_type: Option<&str>, timeout_sec
         if p.len() > 512 || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("HTTP 代理地址非法：不能包含空白或控制字符".into());
         }
-        let addr = if p.contains("://") { p.to_string() } else { format!("https://{}", p) };
-        if !addr.starts_with("https://") {
-            return Err("HTTP 代理仅支持 https:// 地址".into());
+        let addr = if p.contains("://") { p.to_string() } else { format!("http://{}", p) };
+        let lower = addr.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return Err("HTTP 代理仅支持 http:// 或 https:// 地址".into());
         }
         b = b.proxy(reqwest::Proxy::all(&addr).map_err(|e| format!("HTTP 代理地址非法：{e}"))?);
     }
     b.build().map_err(|e| e.to_string())
+}
+
+const UPDATE_LATEST_URL: &str = "https://github.com/ifeng369/mssql-ha/releases/latest/download/latest.json";
+
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let (mut x, mut y) = (norm(a), norm(b));
+    let n = x.len().max(y.len()).max(1);
+    x.resize(n, 0);
+    y.resize(n, 0);
+    x.cmp(&y)
+}
+
+fn latest_version_of(v: &Value) -> String {
+    v.get("version")
+        .or_else(|| v.get("tag_name"))
+        .or_else(|| v.get("tag"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string()
+}
+
+fn proxied_url(url: &str, proxy: &str) -> Result<String, String> {
+    if proxy.is_empty() { return Ok(url.to_string()); }
+    if proxy.len() > 512 || proxy.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("代理加速地址非法：不能包含空白或控制字符".into());
+    }
+    if !url.starts_with("https://") {
+        return Err("代理加速仅支持 https 目标地址".into());
+    }
+    let p = proxy.trim();
+    if !p.to_ascii_lowercase().starts_with("https://") {
+        return Err("代理加速地址仅支持 https://".into());
+    }
+    if p.contains("{url}") {
+        return Ok(p.replace("{url}", url));
+    }
+    let base = p.trim_end_matches('/');
+    if base == "https:" || base.ends_with("://") {
+        return Err("代理加速地址缺少主机".into());
+    }
+    Ok(format!("{}/{}", base, url))
+}
+
+fn normalize_asset(v: Option<&Value>) -> Value {
+    let Some(asset) = v else { return Value::Null; };
+    let mut a = asset.clone();
+    if let Some(obj) = a.as_object_mut() {
+        let has_name = obj.get("name").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if !has_name {
+            if let Some(file) = obj.get("file").and_then(|x| x.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                obj.insert("name".into(), Value::String(file.to_string()));
+            }
+        }
+        if !obj.get("size").map(|x| x.is_number()).unwrap_or(false) {
+            obj.insert("size".into(), serde_json::json!(0));
+        }
+    }
+    a
+}
+
+fn proxy_asset(v: Option<&Value>, proxy: &str) -> Result<Value, String> {
+    let mut a = normalize_asset(v);
+    if proxy.trim().is_empty() || a.is_null() { return Ok(a); }
+    if let Some(url) = a.get("url").and_then(|x| x.as_str()) {
+        let rewritten = proxied_url(url, proxy)?;
+        if let Some(obj) = a.as_object_mut() {
+            obj.insert("url".into(), Value::String(rewritten));
+        }
+    }
+    Ok(a)
+}
+
+fn build_check_manifest(v: &Value, current: &str, proxy: &str, proxy_type: &str) -> Result<Value, String> {
+    let url_proxy = if proxy_type.eq_ignore_ascii_case("http") { "" } else { proxy };
+    let latest = latest_version_of(v);
+    if latest.is_empty() {
+        return Err("更新清单缺少版本号".into());
+    }
+    let notes = v
+        .get("notes")
+        .or_else(|| v.get("body"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    let mut agent = proxy_asset(v.get("agent"), url_proxy)?;
+    let mut updater = proxy_asset(v.get("updater"), url_proxy)?;
+    let console = proxy_asset(v.get("console"), url_proxy)?;
+    let mut agents = serde_json::Map::new();
+    if let Some(map) = v.get("agents").and_then(|x| x.as_object()) {
+        for platform in ["windows", "linux"] {
+            let Some(entry) = map.get(platform) else { continue; };
+            let pa = proxy_asset(entry.get("agent"), url_proxy)?;
+            let pu = proxy_asset(entry.get("updater"), url_proxy)?;
+            agents.insert(platform.into(), serde_json::json!({ "agent": pa, "updater": pu }));
+        }
+    }
+    if agents.is_empty() && !agent.is_null() {
+        agents.insert("windows".into(), serde_json::json!({ "agent": agent, "updater": updater }));
+    }
+    if agent.is_null() {
+        if let Some(win) = agents.get("windows") {
+            agent = win.get("agent").cloned().unwrap_or(Value::Null);
+            updater = win.get("updater").cloned().unwrap_or(Value::Null);
+        }
+    }
+    Ok(serde_json::json!({
+        "current": current,
+        "latest": latest,
+        "hasUpdate": compare_versions(&latest, current) == std::cmp::Ordering::Greater,
+        "notes": notes,
+        "agent": agent,
+        "updater": updater,
+        "console": console,
+        "agents": Value::Object(agents),
+    }))
+}
+
+/// 检查更新在网络上是控制端本机行为：HTTP 代理地址（如 127.0.0.1:7897）相对控制端本机生效，不依赖远端 agent。
+async fn check_update_impl(proxy: &str, proxy_type: &str) -> Result<Value, String> {
+    let is_http = proxy_type.eq_ignore_ascii_case("http");
+    let url = if is_http { UPDATE_LATEST_URL.to_string() } else { proxied_url(UPDATE_LATEST_URL, proxy)? };
+    let client = update_http_client(Some(proxy), Some(proxy_type), 20)?;
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "MssqlHA-console")
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+        .map_err(|e| format!("获取更新清单失败：{e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("远端仓库还没有发布版本".into());
+    }
+    let resp = resp.error_for_status().map_err(|e| format!("更新清单请求失败：{e}"))?;
+    let body = resp.text().await.map_err(|e| format!("读取更新清单失败：{e}"))?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| format!("更新清单格式错误：{e}"))?;
+    build_check_manifest(&v, env!("CARGO_PKG_VERSION"), proxy, proxy_type)
+}
+
+#[tauri::command]
+async fn update_check(proxy: Option<String>, proxy_type: Option<String>) -> Result<Value, String> {
+    let p = proxy.unwrap_or_default();
+    let t = proxy_type.unwrap_or_else(|| "prefix".to_string());
+    check_update_impl(p.trim(), t.trim()).await
 }
 
 /// 控制端联网下载更新包（Agent 不主动访问更新源），校验 SHA256 后缓存到控制端临时目录
@@ -815,7 +981,7 @@ pub fn run() {
         }))
         .manage(AgentTarget(Mutex::new(String::new())))
         .manage(AgentToken(Mutex::new(String::new())))
-        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, scan_clusters, scan_joinable, update_console, update_fetch, update_read_local, window_minimize, window_close])
+        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, scan_clusters, scan_joinable, update_check, update_console, update_fetch, update_read_local, window_minimize, window_close])
         .run(tauri::generate_context!())
         .expect("tauri run failed");
 }

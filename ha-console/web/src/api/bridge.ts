@@ -130,7 +130,10 @@ export const api = {
   logs: (tail = 300) => call<{ lines: LogLine[]; total?: number }>('logs.read', { tail }),
   logsPaged: (params: { page: number; pageSize: number; category?: string; level?: string; q?: string; from?: string; to?: string }) =>
     call<{ lines: LogLine[]; total: number; page: number; pageSize: number; totalPages: number }>('logs.read', params),
-  updateCheck: (proxy = '', proxyType = 'prefix') => call<UpdateCheck>('app.update.check', { proxy, proxyType }, 30000),
+  updateCheck: (proxy = '', proxyType = 'prefix') => {
+    if (!isNative) return mockCall<UpdateCheck>('app.update.check', { proxy, proxyType }) as Promise<UpdateCheck>;
+    return invoke<UpdateCheck>('update_check', { proxy, proxyType });
+  },
   updateStatus: () => call<UpdateStatus>('app.update.status', {}),
   updateDownload: (url: string, name: string, sha256: string, size: number, signature = '') =>
     call<{ file: string; received: number }>('app.update.download', { url, name, sha256, size, signature }, 0),

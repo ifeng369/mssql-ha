@@ -81,10 +81,10 @@ fn http_proxy_addr(proxy: &str) -> Result<Option<String>, String> {
         return Err("HTTP 代理地址非法：不能包含空白或控制字符".into());
     }
     let p = proxy.trim();
-    let p = if p.contains("://") { p.to_string() } else { format!("https://{}", p) };
+    let p = if p.contains("://") { p.to_string() } else { format!("http://{}", p) };
     let lower = p.to_ascii_lowercase();
-    if !lower.starts_with("https://") {
-        return Err("HTTP 代理仅支持 https:// 地址".into());
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("HTTP 代理仅支持 http:// 或 https:// 地址".into());
     }
     if p.split_once("://").map(|x| x.1).unwrap_or("").is_empty() {
         return Err("HTTP 代理地址缺少主机".into());
@@ -449,8 +449,9 @@ mod tests {
         assert_eq!(mh["agent"]["url"], raw["agent"]["url"]);
         assert_eq!(mh["console"]["url"], raw["console"]["url"]);
         assert_eq!(mh["agents"]["linux"]["agent"]["url"], raw["agents"]["linux"]["agent"]["url"]);
-        assert_eq!(http_proxy_addr("127.0.0.1:7890").unwrap().as_deref(), Some("https://127.0.0.1:7890"));
-        assert!(http_proxy_addr("http://127.0.0.1:7890").is_err());
+        assert_eq!(http_proxy_addr("127.0.0.1:7890").unwrap().as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(http_proxy_addr("http://127.0.0.1:7890").unwrap().as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(http_proxy_addr("https://127.0.0.1:7890").unwrap().as_deref(), Some("https://127.0.0.1:7890"));
         assert!(http_proxy_addr("ftp://127.0.0.1").is_err());
     let m2 = build_check_manifest(&legacy, "0.1.9", "", "prefix").unwrap();
         assert!(m2["agents"]["windows"]["agent"]["name"].is_null());
