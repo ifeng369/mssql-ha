@@ -241,7 +241,9 @@ async function download(row: BackupFile) {
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       if (bytes.length) chunks.push(bytes);
       offset += bytes.length;
-      if (r.eof || bytes.length === 0) break;
+      // 旧版 Agent 一次返回整文件且不带 eof；只有新版明确返回 eof=false 才继续分片
+      if (r.eof !== false || bytes.length === 0) break;
+      if (typeof r.total === 'number' && r.total > 0 && offset >= r.total) break;
     }
     const url = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'application/octet-stream' }));
     const a = document.createElement('a');
