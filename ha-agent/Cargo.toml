@@ -1,6 +1,6 @@
 [package]
 name = "ha-agent"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 description = "MssqlHA agent: election/VIP/sync/backup scheduler, headless service"
 
