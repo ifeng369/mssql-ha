@@ -27,13 +27,16 @@ mod imp {
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::System::Services::{
-        CloseServiceHandle, ControlService, CreateServiceW, DeleteService, EnumServicesStatusExW,
-        OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW,
-        SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
-        SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
-        SERVICE_STOPPED, SERVICE_WIN32, SERVICE_WIN32_OWN_PROCESS,
+        ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+        EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
+        ENUM_SERVICE_STATUS_PROCESSW, SC_ACTION, SC_ACTION_RESTART, SC_ENUM_PROCESS_INFO,
+        SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+        SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS,
+        SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32,
+        SERVICE_WIN32_OWN_PROCESS,
     };
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
     use winreg::RegKey;
@@ -307,6 +310,29 @@ mod imp {
         }
     }
 
+    /// 进程崩溃或被终止后由 SCM 自动拉起，首次 5s、随后 10s / 30s。
+    fn apply_service_recovery(svc: SC_HANDLE) -> Result<(), String> {
+        let actions = [
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5000 },
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 10000 },
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 30000 },
+        ];
+        let fa = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86400,
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_ptr() as *mut SC_ACTION,
+            ..Default::default()
+        };
+        let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: windows::core::BOOL(1) };
+        unsafe {
+            ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, Some(&fa as *const _ as *const _))
+                .map_err(|e| format!("{}", e))?;
+            ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, Some(&flag as *const _ as *const _))
+                .map_err(|e| format!("{}", e))?;
+        }
+        Ok(())
+    }
+
     fn api_service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
         let wname = wide(name);
         let wdisplay = wide(display);
@@ -327,6 +353,9 @@ mod imp {
                 SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                 pcwstr(&wbin), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null())
                 .map_err(|e| { let _ = CloseServiceHandle(scm); format!("创建 Windows 服务失败：{}", e) })?;
+            if let Err(e) = apply_service_recovery(svc) {
+                eprintln!("配置服务自动重启失败：{}", e);
+            }
             let start = StartServiceW(svc, None);
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
@@ -504,6 +533,8 @@ mod imp {
         let _ = run_cli("sc.exe", &["stop", name]);
         let _ = run_cli("sc.exe", &["delete", name]);
         run_cli("sc.exe", &["create", name, "binPath=", &bin, "start=", "auto", "DisplayName=", display])?;
+        let _ = run_cli("sc.exe", &["failure", name, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000"]);
+        let _ = run_cli("sc.exe", &["failureflag", name, "1"]);
         run_cli("sc.exe", &["start", name]).map(|_| ())
     }
     pub fn service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {

@@ -213,11 +213,20 @@ fn service_bin(exe: &std::path::Path, port: u16, data_dir: &str) -> String {
 }
 
 #[cfg(windows)]
+fn configure_service_recovery(name: &str) {
+    let _ = std::process::Command::new("sc.exe")
+        .args(["failure", name, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000"])
+        .output();
+    let _ = std::process::Command::new("sc.exe").args(["failureflag", name, "1"]).output();
+}
+
+#[cfg(windows)]
 fn start_service(name: &str, exe: &std::path::Path, port: u16, data_dir: &str) -> Result<(), String> {
     let bin = service_bin(exe, port, data_dir);
     let exists = std::process::Command::new("sc.exe").args(["query", name]).output().map(|o| o.status.success()).unwrap_or(false);
     let out = if exists {
         let _ = std::process::Command::new("sc.exe").args(["config", name, "binPath=", &bin, "start=", "auto"]).output();
+        configure_service_recovery(name);
         std::process::Command::new("sc.exe").args(["start", name]).output()
     } else {
         let out = std::process::Command::new("sc.exe")
@@ -227,6 +236,7 @@ fn start_service(name: &str, exe: &std::path::Path, port: u16, data_dir: &str) -
         if !out.status.success() {
             return Err(format!("sc create failed: {}", String::from_utf8_lossy(&out.stdout).trim()));
         }
+        configure_service_recovery(name);
         std::process::Command::new("sc.exe").args(["start", name]).output()
     }
     .map_err(|e| format!("sc start failed: {}", e))?;
