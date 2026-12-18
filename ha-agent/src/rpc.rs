@@ -576,6 +576,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                                 if let Some(db) = pn.get("dbRunning").and_then(|x| x.as_bool()) { node.db_running = db; }
                                 if let Some(md) = pn.get("mssqlDeployed").and_then(|x| x.as_bool()) { node.mssql_deployed = md && node.db_running; }
                                 if let Some(mv) = pn.get("mssqlVersion").and_then(|x| x.as_str()) { if !mv.is_empty() { node.mssql_version = mv.to_string(); } }
+                                if let Some(av) = pn.get("agentVersion").and_then(|x| x.as_str()) { if !av.is_empty() { node.agent_version = av.to_string(); } }
                                 if let Some(mc) = pn.get("mssqlCheckedAt").and_then(|x| x.as_str()) { if !mc.is_empty() { node.mssql_checked_at = mc.to_string(); } }
                                 if let Ok(checks) = serde_json::from_value::<Vec<MssqlCheck>>(pn.get("mssql").cloned().unwrap_or(Value::Null)) {
                                     if !checks.is_empty() { node.mssql = checks; }
