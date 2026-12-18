@@ -9,6 +9,11 @@ declare const __APP_VERSION__: string;
 const consoleVersion = __APP_VERSION__;
 
 const proxy = ref('');
+const proxyType = ref<'prefix' | 'http'>('prefix');
+const proxyTypeOptions = [
+  { label: 'Http代理', value: 'http' },
+  { label: '前缀代理', value: 'prefix' },
+];
 const check = ref<UpdateCheck | null>(null);
 const checking = ref(false);
 const consoleBusy = ref(false);
@@ -85,7 +90,7 @@ async function doCheck() {
   if (checking.value) return;
   checking.value = true;
   try {
-    const data = await api.updateCheck(proxy.value.trim());
+    const data = await api.updateCheck(proxy.value.trim(), proxyType.value);
     check.value = normalizeCheck(data);
     if (!consoleNeedsUpdate.value && !agentNeedsUpdate.value) MessagePlugin.success('已是最新版本');
   } catch (e) {
@@ -99,7 +104,7 @@ async function updateConsoleNow(a: UpdateAsset) {
   consoleBusy.value = true;
   try {
     // 下载验包和自动卸载/安装/重启都交给本机 helper，成功后本进程退出
-    await api.updateConsole(a.url, a.sha256, a.name);
+    await api.updateConsole(a.url, a.sha256, a.name, proxy.value.trim(), proxyType.value);
     MessagePlugin.success('更新包已校验，正在自动卸载、安装并启动新版本');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
@@ -149,9 +154,9 @@ interface PreparedPlatform {
 async function updateAgents() {
   if (agentBusy.value || !check.value) return;
   const latest = check.value.latest;
-  const targets = nodes.value.filter((n) => n.online && needUpdate(n));
+  const targets = nodes.value.filter((n) => n.online);
   if (!targets.length) {
-    MessagePlugin.warning('没有需要更新的在线 agent 节点');
+    MessagePlugin.warning('没有在线的 agent 节点');
     return;
   }
   const agentsMap = check.value.agents || {};
@@ -188,8 +193,8 @@ async function updateAgents() {
         continue;
       }
       log(`下载 ${platform} 平台的 agent 与 updater 更新包…`);
-      const fa = await api.updateFetch(assets.agent.url, safeName(assets.agent.name), assets.agent.sha256);
-      const fu = await api.updateFetch(assets.updater.url, safeName(assets.updater.name), assets.updater.sha256);
+      const fa = await api.updateFetch(assets.agent.url, safeName(assets.agent.name), assets.agent.sha256, proxy.value.trim(), proxyType.value);
+      const fu = await api.updateFetch(assets.updater.url, safeName(assets.updater.name), assets.updater.sha256, proxy.value.trim(), proxyType.value);
       const agentChunks = await readAll(fa.file);
       const updaterChunks = await readAll(fu.file);
       prepared.set(platform, { agent: assets.agent, updater: assets.updater, agentChunks, updaterChunks });
@@ -238,9 +243,11 @@ async function updateAgents() {
     <div class="card">
       <div class="card-title">检查更新</div>
       <div class="proxy-row">
+        <t-select v-model="proxyType" :options="proxyTypeOptions" style="width: 128px; flex: 0 0 128px" :disabled="checking" />
         <t-input
           v-model="proxy"
-          placeholder="代理加速（可选，如 https://ghproxy.net/ 或 https://ghproxy.net/{url}）"
+          class="proxy-input"
+          placeholder="代理地址（可选，如 http://127.0.0.1:7890 或 https://ghproxy.net/）"
           clearable
           :disabled="checking"
           @enter="doCheck"
@@ -271,7 +278,7 @@ async function updateAgents() {
       <div v-if="agentNeedsUpdate" class="update-item">
         <div class="update-info">
           <div class="update-name">agent端</div>
-          <div class="muted">按在线节点平台（Windows/Linux）下载对应的多平台 agent 与 updater 更新包并分发更新</div>
+          <div class="muted">先将 Windows/Linux 对应平台的 agent 与 updater 更新包下载到本机，再分发给所有在线原生 agent 节点执行更新</div>
         </div>
         <t-button theme="primary" :loading="agentBusy" :disabled="consoleBusy" @click="updateAgents">
           更新

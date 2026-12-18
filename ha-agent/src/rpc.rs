@@ -2367,7 +2367,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
         }
         "app.update.check" => {
             let proxy = params.get("proxy").and_then(|v| v.as_str()).unwrap_or("");
-            crate::update::check_update(proxy).await
+            let proxy_type = params.get("proxyType").or_else(|| params.get("proxy_type"))
+                .and_then(|v| v.as_str()).unwrap_or("prefix");
+            crate::update::check_update(proxy, proxy_type).await
         }
         "app.update.status" => {
             let p = st.update_prog.lock().await.clone();

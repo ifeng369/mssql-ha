@@ -130,9 +130,26 @@ fn update_cache_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("mssqlha-console-update-cache")
 }
 
+fn update_http_client(proxy: Option<&str>, proxy_type: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let p = proxy.unwrap_or("").trim();
+    let is_http = proxy_type.unwrap_or("prefix").eq_ignore_ascii_case("http");
+    let mut b = reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
+    if is_http && !p.is_empty() {
+        if p.len() > 512 || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("HTTP 代理地址非法：不能包含空白或控制字符".into());
+        }
+        let addr = if p.contains("://") { p.to_string() } else { format!("http://{}", p) };
+        if !(addr.starts_with("http://") || addr.starts_with("https://")) {
+            return Err("HTTP 代理仅支持 http:// 或 https://".into());
+        }
+        b = b.proxy(reqwest::Proxy::all(&addr).map_err(|e| format!("HTTP 代理地址非法：{e}"))?);
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
 /// 控制端联网下载更新包（Agent 不主动访问更新源），校验 SHA256 后缓存到控制端临时目录
 #[tauri::command]
-async fn update_fetch(url: String, name: String, sha256: String) -> Result<Value, String> {
+async fn update_fetch(url: String, name: String, sha256: String, proxy: Option<String>, proxy_type: Option<String>) -> Result<Value, String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) { return Err("更新地址非法".into()); }
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") || name.len() > 128 {
         return Err("更新包文件名非法".into());
@@ -140,9 +157,7 @@ async fn update_fetch(url: String, name: String, sha256: String) -> Result<Value
     let dir = update_cache_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
     let target = dir.join(&name);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build().map_err(|e| e.to_string())?;
+    let client = update_http_client(proxy.as_deref(), proxy_type.as_deref(), 300)?;
     let resp = client.get(&url).header("User-Agent", "MssqlHA-console").send().await
         .map_err(|e| format!("下载更新包失败：{e}"))?;
     let mut resp = resp.error_for_status().map_err(|e| format!("下载更新包失败：{e}"))?;
@@ -290,7 +305,7 @@ fn dirs_local_appdata() -> Option<std::path::PathBuf> {
 /// 不用 PS 等待脚本：安装器是独立进程，本进程退出后它才接管，不存在“自己替换自己”的竞态，也不怕 AV/执行策略拦截。
 /// 发布资产建议用安装器（.exe）；若资产本身就是绿色版主程序，拉起后即以新版本运行。
 #[tauri::command]
-async fn update_console(url: String, sha256: String, name: String) -> Result<String, String> {
+async fn update_console(url: String, sha256: String, name: String, proxy: Option<String>, proxy_type: Option<String>) -> Result<String, String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("更新地址非法".into());
     }
@@ -300,10 +315,7 @@ async fn update_console(url: String, sha256: String, name: String) -> Result<Str
     let dir = std::env::temp_dir().join("mssqlha-console-update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
     let target = dir.join(&name);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = update_http_client(proxy.as_deref(), proxy_type.as_deref(), 60)?;
     let resp = client
         .get(&url)
         .header("User-Agent", "MssqlHA-console")

@@ -504,10 +504,13 @@ Windows 运行 `MssqlHA_Console_<version>_x64-setup.exe`，按向导完成安装
 
 侧边栏 **关于应用**：
 
-- 顶部 **检查更新** 卡片：可在“代理加速”输入框填写下载加速前缀（如 `https://ghproxy.net/`）或 `{url}` 模板（如 `https://ghproxy.net/{url}`），再点击“检查更新”。读取 `latest.json`，比较当前控制端/各在线节点 Agent 版本。
+- 顶部 **检查更新** 卡片：代理加速输入框前有下拉选项 **Http代理** / **前缀代理**（默认前缀代理）：
+  - 前缀代理：填写下载加速前缀（如 `https://ghproxy.net/`）或 `{url}` 模板（如 `https://ghproxy.net/{url}`），清单和安装包 URL 都会被重写。
+  - Http代理：填写 HTTP 代理地址（如 `http://127.0.0.1:7890`），读取更新清单及下载更新包时通过该 HTTP 代理发送请求，不改写资产 URL。
+  - 点击“检查更新”读取 `latest.json`，比较当前控制端/各在线节点 Agent 版本。
 - **发现新版本** 后列出“控制端”和“agent 端”，点击对应 **更新** 按钮：
   - 控制端：下载安装包并自动校验 SHA256，再由更新 helper 等待旧进程退出、静默卸载旧版、静默安装新版并启动新控制端，无需人工点击安装向导。
-  - agent 端：按节点平台（Windows/Linux）下载 `latest.json` 的 `agents.windows` 或 `agents.linux` 对应 Agent/updater 包，分片推送到需要更新的在线节点，由节点上的 `ha-updater` 完成 SHA256 校验、二进制替换、重启和失败回滚。Linux 更新会设置可执行权限；Windows 服务模式会通过服务控制器重启。
+  - agent 端：先将各平台对应的多平台 agent 与 updater 更新包下载到控制端本机缓存，再分片分发给所有在线原生 agent 节点执行更新；容器节点（Podman/Docker）会跳过并提示重建镜像。节点上的 `ha-updater` 完成 SHA256 校验、二进制替换、重启和失败回滚。Linux 更新会设置可执行权限；Windows 服务模式会通过服务控制器重启。
 - 在线更新前提：节点 Agent 同目录存在对应平台的 `ha-updater`；Linux 容器部署建议通过重建镜像升级。
 
 ---

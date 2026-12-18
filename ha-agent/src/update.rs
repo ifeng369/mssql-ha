@@ -75,12 +75,39 @@ pub fn proxied_url(url: &str, proxy: &str) -> Result<String, String> {
     Ok(format!("{}/{}", base, url))
 }
 
-async fn fetch_latest(proxy: &str) -> Result<Value, String> {
-    let url = proxied_url(LATEST_URL, proxy)?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+fn http_proxy_addr(proxy: &str) -> Result<Option<String>, String> {
+    if proxy.is_empty() { return Ok(None); }
+    if proxy.len() > 512 || proxy.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("HTTP 代理地址非法：不能包含空白或控制字符".into());
+    }
+    let p = proxy.trim();
+    let p = if p.contains("://") { p.to_string() } else { format!("http://{}", p) };
+    let lower = p.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("HTTP 代理仅支持 http:// 或 https:// 地址".into());
+    }
+    if p.split_once("://").map(|x| x.1).unwrap_or("").is_empty() {
+        return Err("HTTP 代理地址缺少主机".into());
+    }
+    Ok(Some(p))
+}
+
+fn latest_client(proxy: &str, proxy_type: &str) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20));
+    if proxy_type.eq_ignore_ascii_case("http") {
+        if let Some(p) = http_proxy_addr(proxy)? {
+            let pxy = reqwest::Proxy::all(&p).map_err(|e| format!("HTTP 代理地址非法：{}", e))?;
+            builder = builder.proxy(pxy);
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+async fn fetch_latest(proxy: &str, proxy_type: &str) -> Result<Value, String> {
+    let use_http_proxy = proxy_type.eq_ignore_ascii_case("http");
+    let url = if use_http_proxy { LATEST_URL.to_string() } else { proxied_url(LATEST_URL, proxy)? };
+    let client = latest_client(proxy, proxy_type)?;
     let resp = client
         .get(&url)
         .header("User-Agent", "MssqlHA-agent")
@@ -126,7 +153,8 @@ fn proxy_asset(v: Option<&Value>, proxy: &str) -> Result<Value, String> {
     Ok(a)
 }
 
-fn build_check_manifest(v: &Value, current: &str, proxy: &str) -> Result<Value, String> {
+fn build_check_manifest(v: &Value, current: &str, proxy: &str, proxy_type: &str) -> Result<Value, String> {
+    let url_proxy = if proxy_type.eq_ignore_ascii_case("http") { "" } else { proxy };
     let latest = latest_version_of(v);
     if latest.is_empty() {
         return Err("更新清单缺少版本号".into());
@@ -140,15 +168,15 @@ fn build_check_manifest(v: &Value, current: &str, proxy: &str) -> Result<Value, 
         .chars()
         .take(2000)
         .collect::<String>();
-    let mut agent = proxy_asset(v.get("agent"), proxy)?;
-    let mut updater = proxy_asset(v.get("updater"), proxy)?;
-    let console = proxy_asset(v.get("console"), proxy)?;
+    let mut agent = proxy_asset(v.get("agent"), url_proxy)?;
+    let mut updater = proxy_asset(v.get("updater"), url_proxy)?;
+    let console = proxy_asset(v.get("console"), url_proxy)?;
     let mut agents = serde_json::Map::new();
     if let Some(map) = v.get("agents").and_then(|x| x.as_object()) {
         for platform in ["windows", "linux"] {
             let Some(entry) = map.get(platform) else { continue; };
-            let pa = proxy_asset(entry.get("agent"), proxy)?;
-            let pu = proxy_asset(entry.get("updater"), proxy)?;
+            let pa = proxy_asset(entry.get("agent"), url_proxy)?;
+            let pu = proxy_asset(entry.get("updater"), url_proxy)?;
             agents.insert(platform.into(), json!({ "agent": pa, "updater": pu }));
         }
     }
@@ -175,9 +203,9 @@ fn build_check_manifest(v: &Value, current: &str, proxy: &str) -> Result<Value, 
 }
 
 /// app.update.check：返回 {current, latest, hasUpdate, notes, agent, updater, console, agents}
-pub async fn check_update(proxy: &str) -> Result<Value, String> {
-    let v = fetch_latest(proxy).await?;
-    build_check_manifest(&v, env!("CARGO_PKG_VERSION"), proxy)
+pub async fn check_update(proxy: &str, proxy_type: &str) -> Result<Value, String> {
+    let v = fetch_latest(proxy, proxy_type).await?;
+    build_check_manifest(&v, env!("CARGO_PKG_VERSION"), proxy, proxy_type)
 }
 
 fn update_dir(st: &Arc<AppState>) -> std::path::PathBuf {
@@ -382,14 +410,20 @@ mod tests {
                 }
             }
         });
-        let m = build_check_manifest(&raw, "0.1.9", "https://ghproxy.net/").unwrap();
+        let m = build_check_manifest(&raw, "0.1.9", "https://ghproxy.net/", "prefix").unwrap();
         assert_eq!(m["hasUpdate"], true);
         assert_eq!(m["agent"]["url"], "https://ghproxy.net/https://github.com/x/agent.exe");
         assert_eq!(m["console"]["url"], "https://ghproxy.net/https://github.com/x/setup.exe");
         assert_eq!(m["agents"]["linux"]["agent"]["name"], "ha-agent-linux-x64");
         assert_eq!(m["agents"]["linux"]["updater"]["url"], "https://ghproxy.net/https://github.com/x/updater-linux");
         let legacy = json!({"version": "0.2.0", "agent": {"url": "https://g/a"}, "updater": {"url": "https://g/u"}});
-        let m2 = build_check_manifest(&legacy, "0.1.9", "").unwrap();
+        let mh = build_check_manifest(&raw, "0.1.9", "http://127.0.0.1:7890", "http").unwrap();
+    assert_eq!(mh["agent"]["url"], raw["agent"]["url"]);
+    assert_eq!(mh["console"]["url"], raw["console"]["url"]);
+    assert_eq!(mh["agents"]["linux"]["agent"]["url"], raw["agents"]["linux"]["agent"]["url"]);
+    assert_eq!(http_proxy_addr("127.0.0.1:7890").unwrap().as_deref(), Some("http://127.0.0.1:7890"));
+    assert!(http_proxy_addr("ftp://127.0.0.1").is_err());
+    let m2 = build_check_manifest(&legacy, "0.1.9", "", "prefix").unwrap();
         assert!(m2["agents"]["windows"]["agent"]["name"].is_null());
         assert_eq!(m2["agents"]["windows"]["agent"]["url"], "https://g/a");
         assert!(m2["agents"].get("linux").is_none());
