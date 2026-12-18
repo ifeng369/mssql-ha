@@ -220,9 +220,9 @@ async function updateAgents() {
   if (agentBusy.value || !check.value) return;
   const latest = check.value.latest;
   await refreshClusterStatus();
-  const targets = nodes.value.filter((n) => n.online);
+  const targets = nodes.value.filter((n) => n.online && needUpdate(n));
   if (!targets.length) {
-    MessagePlugin.warning('没有在线的 agent 节点');
+    MessagePlugin.success('所有在线 agent 节点已是最新版本');
     return;
   }
   const agentsMap = check.value.agents || {};
