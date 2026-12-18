@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onActivated, onMounted, ref, watch } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
@@ -132,19 +132,38 @@ const agentCurrentVersion = computed(() => {
   return check.value?.current ? `v${check.value.current}` : '-';
 });
 
-async function doCheck() {
+async function refreshClusterStatus() {
+  try {
+    state.cluster = await api.status();
+  } catch {
+    /* 离线时沿用当前状态 */
+  }
+}
+
+async function doCheck(auto = false) {
   if (checking.value) return;
   checking.value = true;
   try {
     const data = await api.updateCheck(proxy.value.trim(), proxyType.value);
     check.value = normalizeCheck(data);
-    if (!consoleNeedsUpdate.value && !agentNeedsUpdate.value) MessagePlugin.success('已是最新版本');
+    if (!consoleNeedsUpdate.value && !agentNeedsUpdate.value && !auto) {
+      MessagePlugin.success('已是最新版本');
+    }
   } catch (e) {
-    MessagePlugin.error(e instanceof Error ? e.message : String(e));
+    if (!auto) MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
     checking.value = false;
   }
 }
+
+onMounted(() => {
+  void refreshClusterStatus();
+  void doCheck(true);
+});
+onActivated(() => {
+  void refreshClusterStatus();
+  void doCheck(true);
+});
 
 async function updateConsoleNow(a: UpdateAsset) {
   consoleBusy.value = true;
@@ -200,7 +219,7 @@ interface PreparedPlatform {
 async function updateAgents() {
   if (agentBusy.value || !check.value) return;
   const latest = check.value.latest;
-  try { state.cluster = await api.status(); } catch { /* 离线时沿用当前状态 */ }
+  await refreshClusterStatus();
   const targets = nodes.value.filter((n) => n.online);
   if (!targets.length) {
     MessagePlugin.warning('没有在线的 agent 节点');
@@ -264,8 +283,28 @@ async function updateAgents() {
             await api.updatePush(safeName(bundle.updater.name), i, bundle.updaterChunks.length, bundle.updaterChunks[i]);
           }
           const stU = await api.updateStatus();
-          await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256);
-          log(`节点 ${target} 已移交升级程序（目标版本 ${latest}）`);
+          let applyErr: unknown = null;
+          try {
+            await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256);
+          } catch (e) {
+            // apply 会让被更新进程退出，RPC 连接重置属于预期，最终以重启后的版本为准
+            applyErr = e;
+          }
+          let reached = false;
+          for (let attempt = 0; attempt < 60; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1200 : 1000));
+            try {
+              const info = await api.info();
+              if (String(info?.version || '') === latest) {
+                reached = true;
+                break;
+              }
+            } catch { /* agent 重启中，继续等待 */ }
+          }
+          if (!reached) {
+            throw new Error(applyErr ? (applyErr instanceof Error ? applyErr.message : String(applyErr)) : `节点未在预期时间内升级到 ${latest}`);
+          }
+          log(`节点 ${target} 已移交升级程序并重启成功（目标版本 ${latest}）`);
           okCount++;
         } catch (e) {
           log(`节点 ${target} 更新失败：${e instanceof Error ? e.message : String(e)}`);
@@ -275,6 +314,7 @@ async function updateAgents() {
     if (prevTarget) {
       try { await api.setTarget(prevTarget); } catch { /* 选中节点重启中 */ }
     }
+    await refreshClusterStatus();
     if (okCount) MessagePlugin.success(`已向 ${okCount} 个节点分发 agent 更新`);
     else MessagePlugin.warning('没有节点成功分发更新，请查看日志');
   } catch (e) {
@@ -297,9 +337,9 @@ async function updateAgents() {
           placeholder="代理地址（可选，如 http://127.0.0.1:7890 或 https://ghproxy.net/）"
           clearable
           :disabled="checking"
-          @enter="doCheck"
+          @enter="doCheck()"
         />
-        <t-button theme="primary" :loading="checking" @click="doCheck">检查更新</t-button>
+        <t-button theme="primary" :loading="checking" @click="doCheck()">检查更新</t-button>
       </div>
       <div class="muted">当前控制端版本 v{{ consoleVersion }}；检查更新会读取最新版本清单（支持 GitHub 代理加速）。</div>
       <div v-if="!isNative" class="muted">当前为浏览器/模拟模式，控制端自更新只能在桌面端执行。</div>
@@ -345,7 +385,7 @@ async function updateAgents() {
       <div v-if="!nodes.length" class="muted" style="margin-top: 8px">暂无 Agent 节点</div>
       <div v-else class="agent-table">
         <div class="agent-row agent-head">
-          <span>IP</span>
+          <span>节点IP</span>
           <span>主机</span>
           <span>版本</span>
           <span>状态</span>

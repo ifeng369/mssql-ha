@@ -288,6 +288,23 @@ pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConf
     Ok(cfg)
 }
 
+/// TOFU pin：首次保存；节点重装/VIP 漂移导致证书轮换时自动更新（后续可换集群共享 CA 收紧）。
+fn trust_pin(
+    pins: &mut std::collections::HashMap<String, String>,
+    key: &str,
+    fp: &str,
+    path: &std::path::Path,
+) -> bool {
+    if pins.get(key).map(|s| s == fp).unwrap_or(false) {
+        return false;
+    }
+    pins.insert(key.to_string(), fp.to_string());
+    if let Ok(mut f) = std::fs::File::create(path) {
+        let _ = serde_json::to_writer(&mut f, &*pins);
+    }
+    true
+}
+
 #[derive(Debug)]
 struct PinVerifier {
     pins: Arc<Mutex<HashMap<String, String>>>,
@@ -307,17 +324,14 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         let fp = crate::util::hex_encode(Sha256::digest(end_entity.as_ref()));
         let key = format!("{:?}", server_name);
         let mut pins = self.pins.lock().map_err(|_| rustls::Error::General("pin 锁失败".into()))?;
-        match pins.get(&key) {
-            Some(expected) if expected == &fp => Ok(rustls::client::danger::ServerCertVerified::assertion()),
-            Some(_) => Err(rustls::Error::General(format!("TLS pin 不匹配（{} 疑似中间人）", key))),
-            None => {
-                pins.insert(key.clone(), fp);
-                if let Ok(mut f) = std::fs::File::create(&self.path) {
-                    let _ = serde_json::to_writer(&mut f, &*pins);
-                }
-                Ok(rustls::client::danger::ServerCertVerified::assertion())
+        let prev = pins.get(&key).cloned();
+        if prev.as_deref() != Some(fp.as_str()) {
+            if prev.is_some() {
+                tracing::warn!("TLS 证书指纹变化，自动重钉：{}", key);
             }
+            trust_pin(&mut pins, &key, &fp, &self.path);
         }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -343,7 +357,7 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
     }
 }
 
-/// 客户端 TLS 配置：TOFU pin。首次连接记录证书指纹，后续不一致则拒绝。
+/// 客户端 TLS 配置：TOFU pin。首次连接记录证书指纹；证书轮换时自动重钉。
 pub fn tls_client_config(dir: &Path) -> rustls::ClientConfig {
     let path = dir.join("tls-pins.json");
     let pins: HashMap<String, String> = std::fs::read_to_string(&path)
@@ -386,5 +400,20 @@ mod tests {
         assert!(verify_signature(p, "abc").is_err());
         assert!(verify_signature(p, "zz").is_err());
         assert_eq!(verify_signature(p, "").unwrap(), false);
+    }
+
+    #[test]
+    fn trust_pin_updates_changed_fingerprint() {
+        let path = std::env::temp_dir().join(format!("mssqlha-pin-test-{}.json", std::process::id()));
+        let mut pins = HashMap::new();
+        assert!(trust_pin(&mut pins, "node", "old", &path));
+        assert_eq!(pins.get("node").map(String::as_str), Some("old"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("old"));
+        assert!(trust_pin(&mut pins, "node", "new", &path));
+        assert_eq!(pins.get("node").map(String::as_str), Some("new"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
+        assert!(!trust_pin(&mut pins, "node", "new", &path));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
+        let _ = std::fs::remove_file(path);
     }
 }
