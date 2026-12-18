@@ -1103,7 +1103,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
         <div class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:15px">数据库复制 / 日志传送
           <t-tag size="small" variant="outline" :theme="state.cluster?.sync?.running ? 'success' : 'default'">{{ syncChannelLabel(state.cluster?.sync?.channel) }}</t-tag>
           <t-tag v-if="state.cluster?.sync?.running" size="small" variant="outline" :theme="state.cluster?.sync?.isPrimary ? 'primary' : 'success'">{{ state.cluster?.sync?.isPrimary ? '主库源' : '从库同步' }}</t-tag>
-          <t-button size="small" variant="outline" :loading="syncBusy" @click="openSyncDialog">配置同步</t-button>
+          <t-button size="small" variant="outline" theme="primary" :loading="syncBusy" @click="openSyncDialog">配置同步</t-button>
           <t-button size="small" variant="outline" theme="primary" :loading="syncBusy" @click="reseedAll">重新全量</t-button>
           <t-button v-if="state.cluster?.sync?.running" size="small" variant="outline" theme="danger" :loading="syncBusy" @click="stopSyncAll">暂停同步</t-button>
         </div>
