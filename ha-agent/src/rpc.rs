@@ -1,17 +1,17 @@
-﻿use std::collections::HashMap;
+﻿use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+use axum::{extract::{ConnectInfo, State}, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::accounts;
 use crate::model::*;
 use crate::pairing::PairingManager;
-use sha2::{Digest, Sha256};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogEntry {
@@ -56,10 +56,15 @@ pub struct AppState {
     pub ha_admin_pw: RwLock<String>,
     /// 设备唯一 ID（单设备单 agent）
     pub device_id: String,
+    /// 本机凭据加密密钥（secret.key，不落 cluster.json）
+    pub local_key: String,
+    /// 认证失败限流：来源 IP -> (次数, 首次失败时间)
+    pub auth_fails: std::sync::Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl AppState {
     pub fn new(data_dir: PathBuf, port: u16) -> Arc<Self> {
+        let local_key = crate::util::local_key(&data_dir);
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or("db-node".into());
@@ -145,7 +150,9 @@ impl AppState {
             .ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 let id = format!("dev-{}", crate::util::random_password(10).to_lowercase());
-                let _ = std::fs::write(data_dir.join("device_id.txt"), &id);
+                if let Err(e) = crate::util::write_atomic(&data_dir.join("device_id.txt"), id.as_bytes()) {
+                    tracing::error!("写入 device_id 失败：{}", e);
+                }
                 id
             });
         for n in nodes.iter_mut() {
@@ -207,8 +214,8 @@ impl AppState {
                 }
             }
         }
-        let ha_secret = crate::util::decrypt_secret(&meta.ha_sys_enc, &meta.password_hash);
-        let admin_secret = crate::util::decrypt_secret(&meta.ha_admin_enc, &meta.password_hash);
+        let ha_secret = crate::util::decrypt_secret_compat(&meta.ha_sys_enc, &local_key, &meta.password_hash);
+        let admin_secret = crate::util::decrypt_secret_compat(&meta.ha_admin_enc, &local_key, &meta.password_hash);
         let plan = std::fs::read_to_string(data_dir.join("plan.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -244,7 +251,36 @@ impl AppState {
             ha_sys: RwLock::new(ha_secret),
             ha_admin_pw: RwLock::new(admin_secret),
             device_id,
+            local_key,
+            auth_fails: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn auth_rate_blocked(&self, ip: &str) -> bool {
+        let mut m = self.auth_fails.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((n, t)) = m.get(ip).copied() {
+            if t.elapsed() > Duration::from_secs(60) {
+                m.remove(ip);
+                return false;
+            }
+            return n >= 5;
+        }
+        false
+    }
+
+    pub fn auth_rate_record(&self, ip: &str, ok: bool) {
+        let mut m = self.auth_fails.lock().unwrap_or_else(|e| e.into_inner());
+        if ok {
+            m.remove(ip);
+            return;
+        }
+        let now = Instant::now();
+        let e = m.entry(ip.to_string()).or_insert((0, now));
+        if e.1.elapsed() > Duration::from_secs(60) {
+            *e = (1, now);
+        } else {
+            e.0 = e.0.saturating_add(1);
+        }
     }
 
     pub(crate) async fn push_log(&self, level: &str, category: &str, msg: impl Into<String>) {
@@ -272,20 +308,20 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn rpc_handler(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     req: Json<Value>,
 ) -> impl IntoResponse {
-    // 真实对端地址（axum-server ConnectInfo）
-    let peer_ip = headers.get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let loopback = peer_ip == "127.0.0.1" || peer_ip == "::1";
+    // 只信任 TCP 对端地址，忽略可伪造的 X-Forwarded-For
+    let peer_ip = addr.ip().to_string();
+    let loopback = addr.ip().is_loopback();
     let method = req.0.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let host = headers.get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let auth_method = matches!(method.as_str(), "cluster.auth" | "cluster.verifySelf" | "cluster.verifyNode");
+    if auth_method && st.auth_rate_blocked(&peer_ip) {
+        return (StatusCode::OK, Json(json!({"error": "认证失败次数过多，请 60 秒后重试"})));
+    }
 
     // RPC 鉴权：未入集群（无口令）节点全部放行；已入集群仅引导类方法匿名，其余校验 Bearer token
     let meta = load_meta(&st);
@@ -295,7 +331,8 @@ async fn rpc_handler(
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(|v| v.trim())
             .unwrap_or("");
-        let expected = crate::security::rpc_token(&meta.password_hash);
+        let secret = if meta.token_secret.is_empty() { meta.password_hash.clone() } else { meta.token_secret.clone() };
+        let expected = crate::security::rpc_token(&secret);
         if !crate::security::token_ok(&expected, provided) {
             let _ = st.push_log("warn", "auth", crate::security::redact(&format!("拒绝未授权 RPC {} <- {}", method, peer_ip))).await;
             return (StatusCode::OK, Json(json!({"error": "未授权：缺少或错误的 RPC token"})));
@@ -311,6 +348,9 @@ async fn rpc_handler(
     );
 
     let res = dispatch(&st, &req.0, loopback, &peer_ip).await;
+    if auth_method {
+        st.auth_rate_record(&peer_ip, res.is_ok());
+    }
 
     if audited {
         let actor = headers.get(axum::http::header::AUTHORIZATION)
@@ -342,7 +382,9 @@ async fn rpc_handler(
                 let identity = if via_vip.is_some() { "cluster_vip" } else { "node" };
                 v["identity"] = json!(identity);
                 v["agentPort"] = json!(st.port);
-                v["deviceId"] = json!(st.device_id);
+                if method != "cluster.probe" {
+                    v["deviceId"] = json!(st.device_id);
+                }
                 v["nodeIp"] = json!(local_ip());
                 if let Some((role, vip)) = &via_vip {
                     v["via"] = json!(format!("cluster-vip-{}", role));
@@ -384,7 +426,8 @@ pub async fn migrate_legacy_hasy(st: Arc<AppState>) {
             *st.ha_sys.write().await = new_pw.clone();
             let mut m = load_meta(&st);
             let ph = m.password_hash.clone();
-            m.ha_sys_enc = crate::util::encrypt_secret(&new_pw, &ph);
+            let _ = ph;
+            m.ha_sys_enc = crate::util::encrypt_secret(&new_pw, &st.local_key);
             save_meta(&st, &m);
             let _ = st.push_log("info", "account", "已创建内置集群通信账号 ha_sys").await;
         }
@@ -429,6 +472,51 @@ pub async fn backfill_ownership(st: Arc<AppState>) {
     persist_nodes(&st).await;
 }
 
+fn unique_node_ips(nodes: &[HaNode]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for n in nodes {
+        if !n.ip.is_empty() && seen.insert(n.ip.clone()) {
+            out.push(n.ip.clone());
+        }
+    }
+    out
+}
+
+fn quorum_size(nodes: &[HaNode]) -> usize {
+    let n = unique_node_ips(nodes).len();
+    if n == 0 { 1 } else { n / 2 + 1 }
+}
+
+fn has_quorum(nodes: &[HaNode], reachable: &HashSet<String>) -> bool {
+    let ips = unique_node_ips(nodes);
+    let alive = ips.iter().filter(|ip| reachable.contains(*ip)).count();
+    alive >= quorum_size(nodes) && !ips.is_empty()
+}
+
+/// 只有达到多数派、且自己是对端可达的从节点中 IP 最小者才可升主，避免双主
+fn should_promote(
+    nodes: &[HaNode],
+    self_ip: &str,
+    reachable: &HashSet<String>,
+    leader_ip: &str,
+    leader_bad: bool,
+    self_healthy: bool,
+) -> bool {
+    if !leader_bad || !self_healthy || leader_ip == self_ip || leader_ip.is_empty() {
+        return false;
+    }
+    if !has_quorum(nodes, reachable) {
+        return false;
+    }
+    let mut candidates: Vec<&str> = nodes.iter()
+        .filter(|n| n.ip != leader_ip && reachable.contains(&n.ip) && (n.online || n.ip == self_ip))
+        .map(|n| n.ip.as_str())
+        .collect();
+    candidates.sort_unstable();
+    candidates.first().copied() == Some(self_ip)
+}
+
 /// 只会话内存里缓存，容器内执行 SQL 的路径
 pub async fn spawn_peer_watch(st: Arc<AppState>) {
     let client = crate::security::https_builder().timeout(Duration::from_secs(5)).build().unwrap();
@@ -436,6 +524,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut misses: HashMap<String, u32> = HashMap::new();
     let mut db_misses: HashMap<String, u32> = HashMap::new();
+    let mut no_quorum_rounds: u32 = 0;
     let mut last_vip_plan: Option<(String, String)> = None;
     let mut last_vip_plan_at = Instant::now();
     loop {
@@ -448,41 +537,61 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
         };
         let mut results: Vec<(String, Option<Value>, Option<Duration>)> = Vec::new();
         let mut peer_db: HashMap<String, bool> = HashMap::new();
-        for n in &tracked {
-            let host = if let Some((ip_only, rest)) = n.ip.split_once(':') {
-                format!("{}:{}", ip_only, rest.parse::<u16>().unwrap_or(18630))
-            } else if n.agent_port > 0 {
-                format!("{}:{}", n.ip, n.agent_port)
-            } else { format!("{}:18630", n.ip) };
-            let url = format!("https://{}/rpc", host);
-            let start = Instant::now();
-            let resp = client.post(&url).json(&json!({"method":"cluster.status","params":{}})).send().await;
-            let elapsed = start.elapsed();
-            match resp {
-                Ok(r) => match r.json::<Value>().await {
-                    Ok(v) => {
-                        misses.insert(n.ip.clone(), 0);
-                        let db = v.get("dbRunning").and_then(|x| x.as_bool())
-                            .or_else(|| v.get("nodes").and_then(|x| x.as_array()).and_then(|a| a.first()).and_then(|n0| n0.get("dbRunning")).and_then(|x| x.as_bool()))
-                            .unwrap_or(true);
-                        peer_db.insert(n.ip.clone(), db);
-                        if db { db_misses.insert(n.ip.clone(), 0); }
-                        else { *db_misses.entry(n.ip.clone()).or_insert(0) += 1; }
-                        results.push((n.ip.clone(), Some(v), Some(elapsed)));
-                    }
-                    Err(_) => {
-                        *misses.entry(n.ip.clone()).or_insert(0) += 1;
-                        db_misses.insert(n.ip.clone(), 0);
-                        results.push((n.ip.clone(), None, None));
-                    }
-                },
-                Err(_) => {
-                    *misses.entry(n.ip.clone()).or_insert(0) += 1;
-                    db_misses.insert(n.ip.clone(), 0);
-                    results.push((n.ip.clone(), None, None));
+        let client = Arc::new(client.clone());
+        let mut set = tokio::task::JoinSet::new();
+        for n in tracked.clone() {
+            let client = client.clone();
+            set.spawn(async move {
+                let host = if let Some((ip_only, rest)) = n.ip.split_once(':') {
+                    format!("{}:{}", ip_only, rest.parse::<u16>().unwrap_or(18630))
+                } else if n.agent_port > 0 {
+                    format!("{}:{}", n.ip, n.agent_port)
+                } else { format!("{}:18630", n.ip) };
+                let url = format!("https://{}/rpc", host);
+                let start = Instant::now();
+                let resp = client.post(&url).json(&json!({"method":"cluster.status","params":{}})).send().await;
+                let elapsed = start.elapsed();
+                match resp {
+                    Ok(r) => match r.json::<Value>().await {
+                        Ok(v) if v.get("error").is_none() => {
+                            let db = v.get("dbRunning").and_then(|x| x.as_bool())
+                                .or_else(|| v.get("nodes").and_then(|x| x.as_array()).and_then(|a| a.first()).and_then(|n0| n0.get("dbRunning")).and_then(|x| x.as_bool()))
+                                .unwrap_or(true);
+                            (n.ip, Some(v), Some(elapsed), Some(db))
+                        }
+                        _ => (n.ip, None, None, None),
+                    },
+                    Err(_) => (n.ip, None, None, None),
+                }
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let Ok((ip, v, elapsed, db)) = joined else { continue };
+            match (&v, db) {
+                (Some(_), Some(db)) => {
+                    misses.insert(ip.clone(), 0);
+                    peer_db.insert(ip.clone(), db);
+                    if db { db_misses.insert(ip.clone(), 0); }
+                    else { *db_misses.entry(ip.clone()).or_insert(0) += 1; }
+                    results.push((ip, v, elapsed));
+                }
+                _ => {
+                    *misses.entry(ip.clone()).or_insert(0) += 1;
+                    db_misses.insert(ip.clone(), 0);
+                    results.push((ip, None, None));
                 }
             }
         }
+        let reachable: HashSet<String> = {
+            let mut set = HashSet::new();
+            set.insert(local_ip());
+            for (ip, v, _) in &results {
+                if let Some(val) = v {
+                    if val.get("error").is_none() { set.insert(ip.clone()); }
+                }
+            }
+            set
+        };
 
         let prev_local_alive = st.cluster.read().await.nodes.first().map(|n| n.db_running).unwrap_or(true);
         let mut node_events: Vec<(&'static str, String)> = Vec::new();
@@ -669,7 +778,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                 // 对端更高任期认定本节点为主：对齐任期/角色后继续走本轮主节点 VIP 对账
                 let meta = load_meta(&st);
                 let snap = st.cluster.read().await.clone();
-                persist_meta(&st, &snap, &meta.password_hash);
+                persist_meta(&st, &snap, &meta);
                 let _ = persist_nodes(&st).await;
                 let _ = st.push_log("info", "cluster", format!("同步更高任期 term={}，本节点为主节点", pterm)).await;
             } else {
@@ -681,7 +790,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                 else { let _ = crate::net::unbind_vip(&vip_ro); }
                 let meta = load_meta(&st);
                 let snap = st.cluster.read().await.clone();
-                persist_meta(&st, &snap, &meta.password_hash);
+                persist_meta(&st, &snap, &meta);
                 let _ = persist_nodes(&st).await;
                 let _ = st.push_log("warn", "cluster", format!("检测到更高任期 term={}，本节点让位给主节点 {}", pterm, leader_ip)).await;
                 let _ = st.push_log("warn", "vip", format!("主节点变更：本机解除读写 VIP {}，只读 VIP {} {}", vip, vip_ro, if ro_here { "保留在本机" } else { "同时解除" })).await;
@@ -689,7 +798,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
             }
         }
 
-        // 3) 自动接管：运行态下主节点连续 3 轮（约 15 秒）不可达，或其数据库连续 2 轮（约 10 秒）异常，本节点升为主节点
+        // 3) 自动接管：需多数派在线，且自己是对端可达从节点中 IP 最小者，避免双主
         let promote = {
             let c = st.cluster.read().await;
             if c.phase != Phase::Operational { false } else {
@@ -701,7 +810,8 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                     (Some(sn), Some(ld)) if sn.id != ld.id && ld.ip != self_ip => {
                         let down = misses.get(&ld.ip).copied().unwrap_or(0) >= 3;
                         let db_bad = db_misses.get(&ld.ip).copied().unwrap_or(0) >= 2;
-                        (down || db_bad) && sn.online && sn.db_running && alive
+                        let self_healthy = sn.online && sn.db_running && alive;
+                        should_promote(&c.nodes, &self_ip, &reachable, &ld.ip, down || db_bad, self_healthy)
                     }
                     _ => false,
                 }
@@ -722,7 +832,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
             };
             let meta = load_meta(&st);
             let snap = st.cluster.read().await.clone();
-            persist_meta(&st, &snap, &meta.password_hash);
+            persist_meta(&st, &snap, &meta);
             let _ = persist_nodes(&st).await;
             let _ = st.push_log("warn", "cluster", format!("主节点失联或数据库异常，本节点接管为新的主节点（term={}）", snap.term)).await;
             let _ = st.push_log("warn", "vip", format!("VIP 漂移：读写 VIP {} 漂移至本机 {}；只读 VIP {} 将分配到可用从节点", vip, local_ip(), vip_ro)).await;
@@ -737,6 +847,43 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
             match ro_ip {
                 Some(ip) => bind_vip_on(&st, &ip, &vip_ro, &mask).await,
                 None => { let _ = crate::net::bind_vip(&vip_ro, &mask); }
+            }
+        }
+
+        // 3.5) 主节点失去多数派连续 3 轮：放弃主节点身份并释放 VIP，防止脑裂
+        {
+            let (self_leader, quorum_ok, vip, vip_ro) = {
+                let c = st.cluster.read().await;
+                let sl = c.phase == Phase::Operational && c.leader_id.as_ref()
+                    .map(|lid| c.nodes.iter().any(|n| &n.id == lid && n.ip == local_ip()))
+                    .unwrap_or(false);
+                (sl, has_quorum(&c.nodes, &reachable), c.vip_rw.clone(), c.vip_ro.clone())
+            };
+            if self_leader && !quorum_ok {
+                no_quorum_rounds += 1;
+            } else {
+                no_quorum_rounds = 0;
+            }
+            if self_leader && no_quorum_rounds >= 3 {
+                let _ = crate::net::unbind_vip(&vip);
+                let _ = crate::net::unbind_vip(&vip_ro);
+                let snap = {
+                    let mut c = st.cluster.write().await;
+                    c.phase = Phase::Paired;
+                    c.leader_id = None;
+                    for n in c.nodes.iter_mut() {
+                        n.is_leader = false;
+                        n.role = Role::Secondary;
+                        n.phase = Phase::Paired;
+                    }
+                    c.clone()
+                };
+                let meta = load_meta(&st);
+                persist_meta(&st, &snap, &meta);
+                let _ = persist_nodes(&st).await;
+                no_quorum_rounds = 0;
+                let _ = st.push_log("error", "cluster", "本节点与多数派失联（quorum 不足），已放弃主节点身份").await;
+                let _ = st.push_log("warn", "vip", format!("quorum 保护：已释放本机读写 VIP {} 与只读 VIP {}", vip, vip_ro)).await;
             }
         }
 
@@ -866,18 +1013,25 @@ pub fn load_meta(st: &AppState) -> ClusterMeta {
         .unwrap_or_default()
 }
 
-/// 直接覆盖 cluster.json（同步配置等局部修改用）
-pub fn save_meta(st: &AppState, meta: &ClusterMeta) {
-    let _ = std::fs::write(st.data_dir.join("cluster.json"), serde_json::to_string_pretty(meta).unwrap_or_default());
+fn write_state_file(path: &Path, content: &str) {
+    if let Err(e) = crate::util::write_atomic(path, content.as_bytes()) {
+        tracing::error!("写入状态文件 {} 失败：{}", path.display(), e);
+    }
 }
 
-fn persist_meta(st: &AppState, c: &ClusterStatus, password_hash: &str) {
-    // 同步配置（库名/间隔/账号密码）不在 ClusterStatus 里，写回时保留磁盘上的原值
-    let old = load_meta(st);
+/// 直接覆盖 cluster.json（同步配置等局部修改用）
+pub fn save_meta(st: &AppState, meta: &ClusterMeta) {
+    let path = st.data_dir.join("cluster.json");
+    write_state_file(&path, &serde_json::to_string_pretty(meta).unwrap_or_default());
+}
+
+fn persist_meta(st: &AppState, c: &ClusterStatus, old: &ClusterMeta) {
+    // 同步配置（库名/间隔/账号密码）不在 ClusterStatus 里，写回时保留原值
     let meta = ClusterMeta {
         cluster_id: c.cluster_id.clone(),
         cluster_name: c.cluster_name.clone(),
-        password_hash: password_hash.to_string(),
+        password_hash: old.password_hash.clone(),
+        token_secret: old.token_secret.clone(),
         vip_rw: c.vip_rw.clone(),
         vip_ro: c.vip_ro.clone(),
         vip_mask: c.vip_mask.clone(),
@@ -885,20 +1039,22 @@ fn persist_meta(st: &AppState, c: &ClusterStatus, password_hash: &str) {
         phase: c.phase,
         term: c.term,
         leader_id: c.leader_id.clone(),
-        sync_db: old.sync_db,
-        sync_dbs: old.sync_dbs,
+        sync_db: old.sync_db.clone(),
+        sync_dbs: old.sync_dbs.clone(),
         log_sec: if old.log_sec == 0 { 5 } else { old.log_sec },
-        log_sec_by_db: old.log_sec_by_db,
-        sql_password: old.sql_password,
-        ha_admin_enc: old.ha_admin_enc,
-        ha_sys_enc: old.ha_sys_enc,
+        log_sec_by_db: old.log_sec_by_db.clone(),
+        sql_password: old.sql_password.clone(),
+        ha_admin_enc: old.ha_admin_enc.clone(),
+        ha_sys_enc: old.ha_sys_enc.clone(),
     };
-    let _ = std::fs::write(st.data_dir.join("cluster.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
+    let path = st.data_dir.join("cluster.json");
+    write_state_file(&path, &serde_json::to_string_pretty(&meta).unwrap_or_default());
 }
 
 async fn persist_nodes(st: &AppState) {
     let c = st.cluster.read().await.clone();
-    let _ = std::fs::write(st.data_dir.join("nodes.json"), serde_json::to_string_pretty(&c.nodes).unwrap_or_default());
+    let path = st.data_dir.join("nodes.json");
+    write_state_file(&path, &serde_json::to_string_pretty(&c.nodes).unwrap_or_default());
 }
 
 fn mssql_default_port() -> u16 {
@@ -963,12 +1119,6 @@ fn parse_host_port(s: &str) -> (String, u16) {
     (s.to_string(), 18630)
 }
 
-fn sha256_hex(s: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(s.as_bytes());
-    format!("{:x}", h.finalize())
-}
-
 /// 合并远端节点信息（按 ip+端口）：本机节点以本地为准，不被远端覆盖
 fn merge_remote_node(c: &mut ClusterStatus, n: HaNode) {
     if n.ip == local_ip() { return; }
@@ -1012,7 +1162,7 @@ async fn verify_self(st: &Arc<AppState>, params: &Value) -> Result<Value, String
     if password.is_empty() {
         return Err("缺少集群密码（初始化节点需要用它设置 Ha 用户）".into());
     }
-    if !meta.password_hash.is_empty() && sha256_hex(&password) != meta.password_hash {
+    if !meta.password_hash.is_empty() && !crate::util::verify_password(&password, &meta.password_hash) {
         return Err("集群密码错误".into());
     }
     let db_port = params.get("dbPort").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
@@ -1153,6 +1303,7 @@ async fn push_cluster_state(st: &Arc<AppState>) {
         "clusterName": c.cluster_name,
         "hasPassword": c.has_password,
         "passwordHash": meta.password_hash,
+        "tokenSecret": meta.token_secret,
         "phase": match c.phase { Phase::Operational => "operational", Phase::Paired => "paired", Phase::Unpaired => "unpaired" },
         "term": c.term,
         "leaderIp": leader_ip,
@@ -1332,7 +1483,15 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 }
                 _ => return Err("未知发现类型".into()),
             }
-            Ok(crate::discover::discovery_summary(st, kind == "joinable").await)
+            let mut sum = crate::discover::discovery_summary(st, kind == "joinable").await;
+            if kind != "joinable" {
+                if let Some(obj) = sum.as_object_mut() {
+                    for k in ["deviceId", "vip", "vipRo", "instances"] {
+                        obj.remove(k);
+                    }
+                }
+            }
+            Ok(sum)
         }
         "cluster.discover" => Ok(json!(st.cluster.read().await.nodes.clone())),
         "cluster.syncNodes" => {
@@ -1382,20 +1541,22 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             if let Some(h) = params.get("passwordHash").and_then(|x| x.as_str()) {
                 if !h.is_empty() { meta.password_hash = h.to_string(); }
             }
+            if let Some(ts) = params.get("tokenSecret").and_then(|x| x.as_str()) {
+                if !ts.is_empty() { meta.token_secret = ts.to_string(); }
+            }
             if let Some(v) = params.get("syncDbs").and_then(|x| x.as_array()) {
-                meta.sync_dbs = v.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                meta.sync_dbs = v.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).filter(|s| crate::util::valid_db_name(s)).collect();
                 meta.sync_db = meta.sync_dbs.first().cloned().unwrap_or_default();
             }
             if let Some(v) = params.get("logSec").and_then(|x| x.as_u64()) { if v > 0 { meta.log_sec = v; } }
             if let Some(v) = params.get("logSecByDb").and_then(|x| x.as_object()) {
-                meta.log_sec_by_db = v.iter().filter_map(|(k, val)| val.as_u64().map(|n| (k.clone(), n.clamp(1, 300)))).collect();
+                meta.log_sec_by_db = v.iter().filter_map(|(k, val)| {
+                    if !crate::util::valid_db_name(k) { return None; }
+                    val.as_u64().map(|n| (k.clone(), n.clamp(1, 300)))
+                }).collect();
             }
             let snap = st.cluster.read().await.clone();
-            persist_meta(st, &snap, &meta.password_hash);
-            if !meta.sync_dbs.is_empty() || !meta.log_sec_by_db.is_empty() {
-                // persist_meta 会保留旧的 sync_dbs，这里重新写入最新值
-                save_meta(st, &meta);
-            }
+            persist_meta(st, &snap, &meta);
             persist_nodes(st).await;
             Ok(json!({"ok": true}))
         }
@@ -1409,7 +1570,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             }
             let snap = st.cluster.read().await.clone();
             let meta = load_meta(st);
-            persist_meta(st, &snap, &meta.password_hash);
+            persist_meta(st, &snap, &meta);
             persist_nodes(st).await;
             // 只把「名称」广播给其它节点，且放后台执行：重发全量 cluster.syncState 会重算
             // leader/role，导致各节点反复改判主从而出现同步延迟；转发节点带 forwarded=true 不再继续转发
@@ -1494,7 +1655,6 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 "vipRo": v.get("vipRo").cloned().unwrap_or(json!("")),
                 "identity": identity,
                 "agentPort": v.get("agentPort").cloned().unwrap_or(json!(18630)),
-                "deviceId": v.get("deviceId").cloned().unwrap_or(json!("")),
                 "nodeIp": v.get("nodeIp").cloned().unwrap_or(json!("")),
                 "via": v.get("via").cloned().unwrap_or(json!("node")),
                 "vipRole": v.get("vipRole").cloned().unwrap_or(json!("")),
@@ -1630,6 +1790,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                         "clusterId": self_c.cluster_id,
                         "clusterName": self_c.cluster_name,
                         "passwordHash": self_meta.password_hash,
+                        "tokenSecret": self_meta.token_secret,
                         "plan": self_plan,
                         "node": self_node,
                         "nodes": self_c.nodes,
@@ -1656,12 +1817,13 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                     m.cluster_id = cid.to_string();
                     if let Some(cn) = v.get("clusterName").and_then(|x| x.as_str()) { m.cluster_name = cn.to_string(); }
                     if let Some(ph) = v.get("passwordHash").and_then(|x| x.as_str()) { m.password_hash = ph.to_string(); }
-                    let _ = std::fs::write(st.data_dir.join("cluster.json"), serde_json::to_string_pretty(&m).unwrap_or_default());
+                    if let Some(ts) = v.get("tokenSecret").and_then(|x| x.as_str()) { if !ts.is_empty() { m.token_secret = ts.to_string(); } }
+                    write_state_file(&st.data_dir.join("cluster.json"), &serde_json::to_string_pretty(&m).unwrap_or_default());
                 }
                 if let Some(p) = v.get("plan") {
                     if let Ok(pl) = serde_json::from_value::<BackupPlan>(p.clone()) {
                         *st.plan.write().await = pl;
-                        let _ = std::fs::write(st.data_dir.join("plan.json"), serde_json::to_string_pretty(&*st.plan.read().await).unwrap_or_default());
+                        write_state_file(&st.data_dir.join("plan.json"), &serde_json::to_string_pretty(&*st.plan.read().await).unwrap_or_default());
                     }
                 }
                 let node_val = v.get("node").cloned();
@@ -1738,8 +1900,8 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 if aneeds { return Err(format!("NEED_SA|{}", achk.message)); }
                 if !achk.ok { return Err(format!("管理账户初始化未通过：{}", achk.message)); }
             }
-            let ha_enc = crate::util::encrypt_secret(&ha_sys_pw, &password_hash);
-            let admin_enc = crate::util::encrypt_secret(&ha_admin_pw, &password_hash);
+            let ha_enc = crate::util::encrypt_secret(&ha_sys_pw, &st.local_key);
+            let admin_enc = crate::util::encrypt_secret(&ha_admin_pw, &st.local_key);
             {
                 let mut c = st.cluster.write().await;
                 c.cluster_id = cluster_id.clone();
@@ -1754,6 +1916,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             m.cluster_id = cluster_id.clone();
             m.cluster_name = cluster_name;
             m.password_hash = password_hash.clone();
+            if let Some(ts) = params.get("tokenSecret").and_then(|x| x.as_str()) {
+                if !ts.is_empty() { m.token_secret = ts.to_string(); }
+            }
             m.ha_admin_enc = admin_enc;
             m.ha_sys_enc = ha_enc;
             if let Some(v) = params.get("vipRw").and_then(|x| x.as_str()) { if !v.is_empty() { m.vip_rw = v.into(); } }
@@ -1761,12 +1926,15 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             if let Some(v) = params.get("vipMask").and_then(|x| x.as_str()) { if !v.is_empty() { m.vip_mask = v.into(); } }
             if let Some(v) = params.get("vipGateway").and_then(|x| x.as_str()) { m.vip_gateway = v.into(); }
             if let Some(v) = params.get("syncDbs").and_then(|x| x.as_array()) {
-                m.sync_dbs = v.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                m.sync_dbs = v.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).filter(|s| crate::util::valid_db_name(s)).collect();
                 m.sync_db = m.sync_dbs.first().cloned().unwrap_or_default();
             }
             if let Some(v) = params.get("logSec").and_then(|x| x.as_u64()) { if v > 0 { m.log_sec = v; } }
             if let Some(v) = params.get("logSecByDb").and_then(|x| x.as_object()) {
-                m.log_sec_by_db = v.iter().filter_map(|(k, val)| val.as_u64().map(|n| (k.clone(), n.clamp(1, 300)))).collect();
+                m.log_sec_by_db = v.iter().filter_map(|(k, val)| {
+                    if !crate::util::valid_db_name(k) { return None; }
+                    val.as_u64().map(|n| (k.clone(), n.clamp(1, 300)))
+                }).collect();
             }
             save_meta(st, &m);
             *st.ha_sys.write().await = ha_sys_pw;
@@ -1778,7 +1946,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             crate::registry::claim(&ikey, &cluster_id, &load_meta(st).cluster_name, &local_ip(), st.port)?;
             if let Some(p) = plan {
                 *st.plan.write().await = p;
-                let _ = std::fs::write(st.data_dir.join("plan.json"), serde_json::to_string_pretty(&*st.plan.read().await).unwrap_or_default());
+                write_state_file(&st.data_dir.join("plan.json"), &serde_json::to_string_pretty(&*st.plan.read().await).unwrap_or_default());
             }
             {
                 let mut c = st.cluster.write().await;
@@ -1853,7 +2021,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let all_nodes = c.nodes.clone();
             let me = all_nodes.iter().find(|n| n.ip == local_ip() && (n.instance_key == ikey || node_port(n) == port)).cloned()
                 .or_else(|| all_nodes.iter().find(|n| n.ip == local_ip()).cloned());
-            Ok(json!({"node": me, "nodes": all_nodes, "clusterId": c.cluster_id, "clusterName": c.cluster_name, "passwordHash": m.password_hash, "plan": st.plan.read().await.clone(), "mssql": [chk]}))
+            Ok(json!({"node": me, "nodes": all_nodes, "clusterId": c.cluster_id, "clusterName": c.cluster_name, "passwordHash": m.password_hash, "tokenSecret": m.token_secret, "plan": st.plan.read().await.clone(), "mssql": [chk]}))
         }
         "cluster.create" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1862,7 +2030,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let sa_pass = params.get("saPassword").and_then(|v| v.as_str()).map(|s| s.to_string());
             let db_port = params.get("dbPort").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
             if name.trim().is_empty() { return Err("集群名称不能为空".into()); }
-            if password.len() < 4 { return Err("集群密码至少 4 位".into()); }
+            if password.len() < 12 { return Err("集群密码至少 12 位".into()); }
             let mut port = if db_port != 0 { db_port } else { mssql_default_port() };
             if !db_alive(port).await {
                 match crate::mssql::ensure_native_tcp(port).await {
@@ -1897,9 +2065,10 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 if !achk.ok { return Err(format!("管理账户初始化未通过：{}", achk.message)); }
             }
             let cluster_id = format!("cluster-{}", chrono::Local::now().timestamp());
-            let ph = sha256_hex(&password);
-            let enc = crate::util::encrypt_secret(&ha_pw, &ph);
-            let admin_enc = crate::util::encrypt_secret(&admin_pw, &ph);
+            let ph = crate::util::hash_password(&password);
+            let token_secret = crate::util::sha256_hex(&format!("{}{}", crate::util::random_password(32), chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)));
+            let enc = crate::util::encrypt_secret(&ha_pw, &st.local_key);
+            let admin_enc = crate::util::encrypt_secret(&admin_pw, &st.local_key);
             {
                 let mut c = st.cluster.write().await;
                 c.cluster_id = cluster_id.clone();
@@ -1923,6 +2092,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             m.cluster_id = cluster_id.clone();
             m.cluster_name = name;
             m.password_hash = ph.clone();
+            m.token_secret = token_secret;
             m.ha_sys_enc = enc;
             m.ha_admin_enc = admin_enc;
             if m.vip_rw.is_empty() { m.vip_rw = "192.168.1.100".into(); }
@@ -1950,9 +2120,10 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 return Ok(v);
             }
             let meta = load_meta(st);
-            if meta.password_hash.is_empty() || sha256_hex(&password) == meta.password_hash {
+            if meta.password_hash.is_empty() || crate::util::verify_password(&password, &meta.password_hash) {
                 // 返回 RPC token（裸 token）：控制端保存后自己拼 `Bearer <token>`，避免重复前缀
-                let token = if meta.password_hash.is_empty() { String::new() } else { crate::security::rpc_token(&meta.password_hash) };
+                let secret = if meta.token_secret.is_empty() { meta.password_hash.clone() } else { meta.token_secret.clone() };
+                let token = if meta.password_hash.is_empty() { String::new() } else { crate::security::rpc_token(&secret) };
                 Ok(json!({"ok": true, "token": token}))
             } else {
                 let _ = st.push_log("warn", "auth", format!("集群认证失败（密码错误，来源 {}）", if ip.is_empty() { "本机" } else { ip.as_str() })).await;
@@ -1995,7 +2166,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             }
             let meta = load_meta(st);
             let snap = st.cluster.read().await.clone();
-            persist_meta(st, &snap, &meta.password_hash);
+            persist_meta(st, &snap, &meta);
             persist_nodes(st).await;
             push_cluster_state(st).await;
             let _ = st.push_log("info", "cluster", format!("集群启动：term={}，主节点 {}", snap.term, leader_ip.clone().unwrap_or_default())).await;
@@ -2048,7 +2219,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             }).await;
             let meta = load_meta(st);
             let snap = st.cluster.read().await.clone();
-            persist_meta(st, &snap, &meta.password_hash);
+            persist_meta(st, &snap, &meta);
             persist_nodes(st).await;
             push_cluster_state(st).await;
             let _ = st.push_log("warn", "cluster", "集群已停止，进入待机状态，所有 VIP 已解除").await;
@@ -2085,7 +2256,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             }
             let meta = load_meta(st);
             let c = st.cluster.read().await.clone();
-            persist_meta(st, &c, &meta.password_hash);
+            persist_meta(st, &c, &meta);
             persist_nodes(st).await;
             push_cluster_state(st).await;
             let _ = st.push_log("info", "vip", format!(
@@ -2136,7 +2307,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             drop(c);
             let meta = load_meta(st);
             let snap = st.cluster.read().await.clone();
-            persist_meta(st, &snap, &meta.password_hash);
+            persist_meta(st, &snap, &meta);
             persist_nodes(st).await;
             // 旧承载节点解绑（已不再承载时）
             if let Some(ip) = old_leader_ip.as_deref() {
@@ -2249,7 +2420,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
         "backup.savePlan" => {
             if let Ok(p) = serde_json::from_value::<BackupPlan>(params.clone()) {
                 *st.plan.write().await = p;
-                let _ = std::fs::write(st.data_dir.join("plan.json"), serde_json::to_string_pretty(&*st.plan.read().await).unwrap_or_default());
+                write_state_file(&st.data_dir.join("plan.json"), &serde_json::to_string_pretty(&*st.plan.read().await).unwrap_or_default());
             }
             Ok(json!({"ok": true}))
         }
@@ -2259,7 +2430,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let port = params.get("port").and_then(|v| v.as_u64()).map(|x| x as u16).filter(|x| *x != 0);
             let db = params.get("db").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-            crate::backup::download(st, name, port, db).await
+            let offset = params.get("offset").and_then(|v| v.as_u64());
+            let len = params.get("len").and_then(|v| v.as_u64());
+            crate::backup::download(st, name, port, db, offset, len).await
         }
         "backup.delete" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -2272,6 +2445,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let db = params.get("db").and_then(|v| v.as_str()).unwrap_or("");
             let kind = params.get("kind").and_then(|v| v.as_str()).unwrap_or("FULL");
             if port == 0 { return Err("缺少 SQL 实例端口".into()); }
+            if !crate::util::valid_db_name(db) { return Err("数据库名非法".into()); }
             crate::backup::run_backup(st, port, db, kind).await
         }
         "backup.push" => crate::backup::backup_push(st, &params).await,
@@ -2405,15 +2579,11 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let version = params.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let updater_file = params.get("updaterFile").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let updater_sha = params.get("updaterSha").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            crate::update::apply_pkg(&st, &file, &sha, &version, &updater_file, &updater_sha).await
+            let signature = params.get("signature").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let updater_signature = params.get("updaterSignature").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            crate::update::apply_pkg(&st, &file, &sha, &version, &updater_file, &updater_sha, &signature, &updater_signature).await
         }
-        "app.update.read" => {
-            let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            match std::fs::read(&path) {
-                Ok(b) => Ok(json!({"data": b64_encode(&b)})),
-                Err(e) => Err(e.to_string()),
-            }
-        }
+        "app.update.read" => Err("已禁用任意文件读取".into()),
         "sync.status" => {
             let port = params.get("dbPort").or_else(|| params.get("port")).and_then(|v| v.as_u64()).map(|x| x as u16).filter(|x| *x != 0);
             let s = crate::sync::current_at(st, port).await;
@@ -2428,6 +2598,16 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 .map(|o| o.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n))).collect());
             let port = params.get("dbPort").or_else(|| params.get("port")).and_then(|v| v.as_u64()).map(|x| x as u16).filter(|x| *x != 0);
             let chosen = dbs.or(db_legacy);
+            if let Some(list) = &chosen {
+                if let Some(bad) = list.iter().find(|d| !crate::util::valid_db_name(d)) {
+                    return Err(format!("数据库名非法：{}", bad));
+                }
+            }
+            if let Some(m) = &log_sec_by_db {
+                if let Some(bad) = m.keys().find(|k| !crate::util::valid_db_name(k)) {
+                    return Err(format!("数据库名非法：{}", bad));
+                }
+            }
             crate::sync::set_config(st, port, chosen, log_sec, log_sec_by_db).await;
             crate::sync::sync_into_cluster(st).await;
             crate::sync::persist(st).await;
@@ -2448,7 +2628,13 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
             let db_legacy = params.get("db").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| vec![s.to_string()]);
             let port = params.get("dbPort").or_else(|| params.get("port")).and_then(|v| v.as_u64()).map(|x| x as u16).filter(|x| *x != 0);
-            let s = crate::sync::start_port(st, dbs.or(db_legacy), port).await?;
+            let chosen = dbs.or(db_legacy);
+            if let Some(list) = &chosen {
+                if let Some(bad) = list.iter().find(|d| !crate::util::valid_db_name(d)) {
+                    return Err(format!("数据库名非法：{}", bad));
+                }
+            }
+            let s = crate::sync::start_port(st, chosen, port).await?;
             Ok(serde_json::to_value(s).unwrap_or(json!({})))
         }
         "sync.stop" => {
@@ -2469,6 +2655,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 None => crate::sync::state_for(st, port).await.db,
             };
             if db.is_empty() { return Err("尚未设置同步数据库".into()); }
+            if !crate::util::valid_db_name(&db) { return Err("数据库名非法".into()); }
             Ok(crate::sync::manifest(st, &db, port))
         }
         "sync.file" => {
@@ -2484,7 +2671,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let valid = name == "full.bak" || name == "undo.bak"
                 || ((name.starts_with("full_") && name.ends_with(".bak")) || (name.starts_with("log_") && name.ends_with(".trn")))
                     && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
-            if !valid || db.is_empty() || db.contains("..") || db.contains('/') || db.contains('\\') {
+            if !valid || db.is_empty() || !crate::util::valid_db_name(&db) {
                 return Err("非法文件名".into());
             }
             let path = crate::sync::file_path(st, port, &db, &name);
@@ -2710,7 +2897,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let meta = load_meta(st);
             let pw = {
                 let cur = st.ha_admin_pw.read().await.clone();
-                if !cur.is_empty() { cur } else { crate::util::decrypt_secret(&meta.ha_admin_enc, &meta.password_hash) }
+                if !cur.is_empty() { cur } else { crate::util::decrypt_secret_compat(&meta.ha_admin_enc, &st.local_key, &meta.password_hash) }
             };
             if pw.is_empty() { return Err("管理账户密码尚未初始化".into()); }
             Ok(json!({"account": "ha_admin", "password": pw}))
@@ -2721,7 +2908,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let input = params.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if input.is_empty() { return Err("密码不能为空".into()); }
             let new_pw = input;
-            let enc = crate::util::encrypt_secret(&new_pw, &meta.password_hash);
+            let enc = crate::util::encrypt_secret(&new_pw, &st.local_key);
             let mut results = serde_json::Map::new();
             match accounts::reset_login_local(st, "ha_admin", &new_pw, None).await {
                 Ok(_) => {
@@ -2751,11 +2938,11 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             if pw.is_empty() && enc.is_empty() { return Err("缺少凭据".into()); }
             let mut m = load_meta(st);
             if let Some(h) = params.get("passwordHash").and_then(|v| v.as_str()) { if !h.is_empty() { m.password_hash = h.to_string(); } }
-            let use_pw = if !pw.is_empty() { pw } else { crate::util::decrypt_secret(&enc, &m.password_hash) };
+            let use_pw = if !pw.is_empty() { pw } else { crate::util::decrypt_secret_compat(&enc, &st.local_key, &m.password_hash) };
             if use_pw.is_empty() { return Err("凭据解密失败".into()); }
             accounts::reset_login_local(st, "ha_admin", &use_pw, None).await?;
             *st.ha_admin_pw.write().await = use_pw.clone();
-            m.ha_admin_enc = if !enc.is_empty() { enc } else { crate::util::encrypt_secret(&use_pw, &m.password_hash) };
+            m.ha_admin_enc = crate::util::encrypt_secret(&use_pw, &st.local_key);
             save_meta(st, &m);
             Ok(json!({"ok": true}))
         }
@@ -2763,7 +2950,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let meta = load_meta(st);
             if meta.cluster_id.is_empty() { return Err("尚未加入集群".into()); }
             let new_pw = crate::util::random_password(24);
-            let enc = crate::util::encrypt_secret(&new_pw, &meta.password_hash);
+            let enc = crate::util::encrypt_secret(&new_pw, &st.local_key);
             let mut results = serde_json::Map::new();
             match accounts::reset_login_local(st, "ha_sys", &new_pw, None).await {
                 Ok(_) => {
@@ -2793,11 +2980,11 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             if pw.is_empty() && enc.is_empty() { return Err("缺少凭据".into()); }
             let mut m = load_meta(st);
             if let Some(h) = params.get("passwordHash").and_then(|v| v.as_str()) { if !h.is_empty() { m.password_hash = h.to_string(); } }
-            let use_pw = if !pw.is_empty() { pw } else { crate::util::decrypt_secret(&enc, &m.password_hash) };
+            let use_pw = if !pw.is_empty() { pw } else { crate::util::decrypt_secret_compat(&enc, &st.local_key, &m.password_hash) };
             if use_pw.is_empty() { return Err("凭据解密失败".into()); }
             accounts::reset_login_local(st, "ha_sys", &use_pw, None).await?;
             *st.ha_sys.write().await = use_pw.clone();
-            m.ha_sys_enc = if !enc.is_empty() { enc } else { crate::util::encrypt_secret(&use_pw, &m.password_hash) };
+            m.ha_sys_enc = crate::util::encrypt_secret(&use_pw, &st.local_key);
             save_meta(st, &m);
             Ok(json!({"ok": true}))
         }
@@ -2805,3 +2992,36 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
     }
 }
 
+
+#[cfg(test)]
+mod quorum_tests {
+    use super::*;
+
+    fn node(ip: &str, online: bool) -> HaNode {
+        HaNode { ip: ip.into(), online, ..Default::default() }
+    }
+
+    #[test]
+    fn quorum_needs_majority() {
+        let nodes = vec![node("10.0.0.1", true), node("10.0.0.2", true), node("10.0.0.3", true)];
+        assert_eq!(quorum_size(&nodes), 2);
+        let mut reach = HashSet::new();
+        reach.insert("10.0.0.1".to_string());
+        assert!(!has_quorum(&nodes, &reach));
+        reach.insert("10.0.0.2".to_string());
+        assert!(has_quorum(&nodes, &reach));
+    }
+
+    #[test]
+    fn only_lowest_reachable_candidate_promotes() {
+        let nodes = vec![node("10.0.0.1", false), node("10.0.0.2", true), node("10.0.0.3", true)];
+        let mut reach = HashSet::new();
+        reach.extend(["10.0.0.2".to_string(), "10.0.0.3".to_string()]);
+        assert!(should_promote(&nodes, "10.0.0.2", &reach, "10.0.0.1", true, true));
+        assert!(!should_promote(&nodes, "10.0.0.3", &reach, "10.0.0.1", true, true));
+        // 失去多数派时不能升主
+        let mut minority = HashSet::new();
+        minority.insert("10.0.0.3".to_string());
+        assert!(!should_promote(&nodes, "10.0.0.3", &minority, "10.0.0.1", true, true));
+    }
+}

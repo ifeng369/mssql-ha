@@ -8,6 +8,23 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 type SqlClient = Client<Compat<TcpStream>>;
 
+const SQL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SQL_QUERY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+
+async fn connect_tcp(config: &Config) -> Result<TcpStream, String> {
+    tokio::time::timeout(SQL_CONNECT_TIMEOUT, TcpStream::connect(config.get_addr()))
+        .await
+        .map_err(|_| "TCP 连接超时".to_string())?
+        .map_err(|e| format!("TCP 连接失败：{}", e))
+}
+
+async fn login(client_config: Config, tcp: TcpStream, label: &str) -> Result<SqlClient, String> {
+    tokio::time::timeout(SQL_CONNECT_TIMEOUT, Client::connect(client_config, tcp.compat_write()))
+        .await
+        .map_err(|_| format!("{}超时", label))?
+        .map_err(|e| format!("{}：{}", label, e))
+}
+
 /// 可长期持有的数据库连接（指定当前数据库），用于防止 AUTO_CLOSE 库空闲关闭导致探针查不到行
 pub(crate) struct DbConn {
     _client: SqlClient,
@@ -21,9 +38,9 @@ impl DbConn {
         config.database(db);
         config.authentication(AuthMethod::sql_server(user, pass));
         config.trust_cert();
-        let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| format!("TCP 连接失败：{}", e))?;
+        let tcp = connect_tcp(&config).await?;
         tcp.set_nodelay(true).ok();
-        let client = Client::connect(config, tcp.compat_write()).await.map_err(|e| format!("TDS 登录失败：{}", e))?;
+        let client = login(config, tcp, "TDS 登录失败").await?;
         Ok(Self { _client: client })
     }
 
@@ -35,9 +52,9 @@ impl DbConn {
         config.database(db);
         config.authentication(AuthMethod::Integrated);
         config.trust_cert();
-        let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| format!("TCP 连接失败：{}", e))?;
+        let tcp = connect_tcp(&config).await?;
         tcp.set_nodelay(true).ok();
-        let client = Client::connect(config, tcp.compat_write()).await.map_err(|e| format!("Windows 身份 TDS 登录失败：{}", e))?;
+        let client = login(config, tcp, "Windows 身份 TDS 登录失败").await?;
         Ok(Self { _client: client })
     }
 
@@ -135,13 +152,9 @@ async fn connect_sql(port: u16, user: &str, pass: &str) -> Result<SqlClient, Str
     config.port(port);
     config.authentication(AuthMethod::sql_server(user, pass));
     config.trust_cert();
-    let tcp = TcpStream::connect(config.get_addr())
-        .await
-        .map_err(|e| format!("TCP 连接失败：{}", e))?;
+    let tcp = connect_tcp(&config).await?;
     tcp.set_nodelay(true).ok();
-    Client::connect(config, tcp.compat_write())
-        .await
-        .map_err(|e| format!("TDS 登录失败：{}", e))
+    login(config, tcp, "TDS 登录失败").await
 }
 
 #[cfg(target_os = "windows")]
@@ -151,13 +164,9 @@ async fn connect_integrated(port: u16) -> Result<SqlClient, String> {
     config.port(port);
     config.authentication(AuthMethod::Integrated);
     config.trust_cert();
-    let tcp = TcpStream::connect(config.get_addr())
-        .await
-        .map_err(|e| format!("TCP 连接失败：{}", e))?;
+    let tcp = connect_tcp(&config).await?;
     tcp.set_nodelay(true).ok();
-    Client::connect(config, tcp.compat_write())
-        .await
-        .map_err(|e| format!("Windows 身份 TDS 登录失败：{}", e))
+    login(config, tcp, "Windows 身份 TDS 登录失败").await
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -179,8 +188,14 @@ fn cell_string(d: ColumnData<'static>) -> String {
 }
 
 async fn query_rows_with(mut client: SqlClient, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let stream = client.simple_query(sql).await.map_err(|e| format!("SQL 执行失败：{}", e))?;
-    let results = stream.into_results().await.map_err(|e| format!("SQL 执行失败：{}", e))?;
+    let stream = tokio::time::timeout(SQL_QUERY_TIMEOUT, client.simple_query(sql))
+        .await
+        .map_err(|_| "SQL 执行超时".to_string())?
+        .map_err(|e| format!("SQL 执行失败：{}", e))?;
+    let results = tokio::time::timeout(SQL_QUERY_TIMEOUT, stream.into_results())
+        .await
+        .map_err(|_| "SQL 读取结果超时".to_string())?
+        .map_err(|e| format!("SQL 执行失败：{}", e))?;
     let _ = client.close().await;
     let mut out = Vec::new();
     for result in results {

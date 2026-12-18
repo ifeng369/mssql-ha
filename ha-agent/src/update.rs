@@ -59,17 +59,17 @@ pub fn proxied_url(url: &str, proxy: &str) -> Result<String, String> {
     let p = proxy.trim();
     let p = if p.contains("://") { p.to_string() } else { format!("https://{}", p) };
     let lower = p.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return Err("代理加速地址仅支持 http/https 或 {url} 模板".into());
+    if !lower.starts_with("https://") {
+        return Err("代理加速地址仅支持 https://".into());
     }
     if p.contains("{url}") {
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err("代理模板仅支持 http/https 目标地址".into());
+        if !url.starts_with("https://") {
+            return Err("代理模板仅支持 https 目标地址".into());
         }
         return Ok(p.replace("{url}", url));
     }
     let base = p.trim_end_matches('/');
-    if base == "https:" || base == "http:" || base.ends_with("://") {
+    if base == "https:" || base.ends_with("://") {
         return Err("代理加速地址缺少主机".into());
     }
     Ok(format!("{}/{}", base, url))
@@ -81,10 +81,10 @@ fn http_proxy_addr(proxy: &str) -> Result<Option<String>, String> {
         return Err("HTTP 代理地址非法：不能包含空白或控制字符".into());
     }
     let p = proxy.trim();
-    let p = if p.contains("://") { p.to_string() } else { format!("http://{}", p) };
+    let p = if p.contains("://") { p.to_string() } else { format!("https://{}", p) };
     let lower = p.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err("HTTP 代理仅支持 http:// 或 https:// 地址".into());
+    if !lower.starts_with("https://") {
+        return Err("HTTP 代理仅支持 https:// 地址".into());
     }
     if p.split_once("://").map(|x| x.1).unwrap_or("").is_empty() {
         return Err("HTTP 代理地址缺少主机".into());
@@ -220,6 +220,12 @@ pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, 
         let mut p = st.update_prog.lock().await;
         *p = UpdateProgress { phase: "downloading".into(), total: size, ..Default::default() };
     }
+    if !crate::util::valid_update_name(name) {
+        return Err("更新包文件名非法".into());
+    }
+    if !url.starts_with("https://") {
+        return Err("更新包下载地址仅支持 https://".into());
+    }
     let target = update_dir(st).join(name);
     // 已有且 SHA 对得上就复用，不断网重复下
     if target.is_file() && !sha.trim().is_empty() {
@@ -274,13 +280,12 @@ pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, 
         *p = UpdateProgress { phase: "error".into(), error: "更新包校验失败".into(), ..Default::default() };
         return Err("更新包 SHA256 校验失败，已删除".into());
     }
-    // Ed25519 签名校验（框架）：有签名则验签，无签名兼容模式放行并告警
+    // Ed25519 强制验签：空签名或校验失败一律拒绝
     match crate::security::verify_signature(&target, sig) {
         Ok(true) => st.push_log("info", "update", format!("更新包 {} Ed25519 签名校验通过", name)).await,
-        Ok(false) => st.push_log("warn", "update", format!("更新包 {} 未携带 Ed25519 签名（兼容模式放行）", name)).await,
-        Err(e) => {
+        Ok(false) | Err(_) => {
             let _ = std::fs::remove_file(&target);
-            return Err(format!("更新包签名校验失败：{}", e));
+            return Err("更新包签名校验失败：缺少有效 Ed25519 签名".into());
         }
     }
     {
@@ -323,11 +328,16 @@ pub async fn apply_pkg(
     version: &str,
     updater_file: &str,
     updater_sha: &str,
+    signature: &str,
+    updater_signature: &str,
 ) -> Result<Value, String> {
+    let updates_root = std::fs::canonicalize(update_dir(st)).map_err(|e| format!("无法定位更新目录：{}", e))?;
     let path = std::path::PathBuf::from(file);
-    if !path.is_file() {
-        return Err("更新包不存在，请先 download/push".into());
+    let canon = std::fs::canonicalize(&path).map_err(|_| "更新包不存在，请先 download/push".to_string())?;
+    if !canon.is_file() || !canon.starts_with(&updates_root) {
+        return Err("更新包路径非法，拒绝应用".into());
     }
+    let path = canon;
     // updater 接管后负责二次校验，sha 必填
     if sha.trim().is_empty() {
         return Err("缺少更新包 SHA256，拒绝应用".into());
@@ -335,6 +345,24 @@ pub async fn apply_pkg(
     let d = sha256_file(&path)?;
     if !d.eq_ignore_ascii_case(sha.trim()) {
         return Err("更新包 SHA256 校验失败，拒绝应用".into());
+    }
+    if !crate::security::verify_signature(&path, signature)? {
+        return Err("更新包 Ed25519 签名校验失败，拒绝应用".into());
+    }
+    if !updater_file.trim().is_empty() {
+        if updater_sha.trim().is_empty() || updater_signature.trim().is_empty() {
+            return Err("缺少 updater SHA256 或签名，拒绝应用".into());
+        }
+        let up = std::fs::canonicalize(updater_file.trim()).map_err(|_| "updater 更新包不存在".to_string())?;
+        if !up.is_file() || !up.starts_with(&updates_root) {
+            return Err("updater 更新包路径非法，拒绝应用".into());
+        }
+        if !sha256_file(&up)?.eq_ignore_ascii_case(updater_sha.trim()) {
+            return Err("updater SHA256 校验失败，拒绝应用".into());
+        }
+        if !crate::security::verify_signature(&up, updater_signature)? {
+            return Err("updater Ed25519 签名校验失败，拒绝应用".into());
+        }
     }
     let current_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{}", e))?;
     let updater = current_exe.with_file_name(if cfg!(windows) { "ha-updater.exe" } else { "ha-updater" });
@@ -417,12 +445,13 @@ mod tests {
         assert_eq!(m["agents"]["linux"]["agent"]["name"], "ha-agent-linux-x64");
         assert_eq!(m["agents"]["linux"]["updater"]["url"], "https://ghproxy.net/https://github.com/x/updater-linux");
         let legacy = json!({"version": "0.2.0", "agent": {"url": "https://g/a"}, "updater": {"url": "https://g/u"}});
-        let mh = build_check_manifest(&raw, "0.1.9", "http://127.0.0.1:7890", "http").unwrap();
-    assert_eq!(mh["agent"]["url"], raw["agent"]["url"]);
-    assert_eq!(mh["console"]["url"], raw["console"]["url"]);
-    assert_eq!(mh["agents"]["linux"]["agent"]["url"], raw["agents"]["linux"]["agent"]["url"]);
-    assert_eq!(http_proxy_addr("127.0.0.1:7890").unwrap().as_deref(), Some("http://127.0.0.1:7890"));
-    assert!(http_proxy_addr("ftp://127.0.0.1").is_err());
+        let mh = build_check_manifest(&raw, "0.1.9", "https://127.0.0.1:7890", "http").unwrap();
+        assert_eq!(mh["agent"]["url"], raw["agent"]["url"]);
+        assert_eq!(mh["console"]["url"], raw["console"]["url"]);
+        assert_eq!(mh["agents"]["linux"]["agent"]["url"], raw["agents"]["linux"]["agent"]["url"]);
+        assert_eq!(http_proxy_addr("127.0.0.1:7890").unwrap().as_deref(), Some("https://127.0.0.1:7890"));
+        assert!(http_proxy_addr("http://127.0.0.1:7890").is_err());
+        assert!(http_proxy_addr("ftp://127.0.0.1").is_err());
     let m2 = build_check_manifest(&legacy, "0.1.9", "", "prefix").unwrap();
         assert!(m2["agents"]["windows"]["agent"]["name"].is_null());
         assert_eq!(m2["agents"]["windows"]["agent"]["url"], "https://g/a");

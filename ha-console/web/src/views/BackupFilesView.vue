@@ -230,23 +230,31 @@ async function doRestore() {
 async function download(row: BackupFile) {
   busy.value = `dl:${row.name}`;
   try {
-    const r = await api.download(row.name, row.db, row.port);
-    const bin = atob(r.base64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' }));
+    const chunks: Uint8Array[] = [];
+    let offset = 0;
+    let name = row.name;
+    for (;;) {
+      const r = await api.download(row.name, row.db, row.port, offset, 1 << 20);
+      name = r.name || name;
+      const bin = atob(r.base64 || '');
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      if (bytes.length) chunks.push(bytes);
+      offset += bytes.length;
+      if (r.eof || bytes.length === 0) break;
+    }
+    const url = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'application/octet-stream' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = r.name;
+    a.download = name;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    MessagePlugin.success(`已下载 ${r.name}`);
+    MessagePlugin.success(`已下载 ${name}`);
   } catch (e) { MessagePlugin.error(e instanceof Error ? e.message : String(e)); }
   finally { busy.value = ''; }
 }
-
 onMounted(() => { void refresh(); void loadHistory(); });
 </script>
 

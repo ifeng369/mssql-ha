@@ -211,6 +211,12 @@ pub async fn user_databases_port(st: &Arc<AppState>, port: u16) -> Result<Vec<St
 pub(crate) struct Paths { pub(crate) host: PathBuf, pub(crate) sql: String, pub(crate) container: bool }
 
 pub(crate) async fn paths(st: &Arc<AppState>, port: u16, db: &str, name: &str) -> Result<Paths, String> {
+    if !crate::util::valid_db_name(db) {
+        return Err("数据库名称非法".into());
+    }
+    if !crate::util::valid_update_name(name) {
+        return Err("同步文件名非法".into());
+    }
     let dir = sync_dir(st, port, db);
     let _ = std::fs::create_dir_all(&dir);
     let sub = format!("hasync/p{}/{}", port, db);
@@ -307,10 +313,15 @@ async fn refresh_state(st: &Arc<AppState>) {
 
 pub async fn persist(st: &Arc<AppState>) {
     let def = current_at(st, None).await;
-    let _ = std::fs::write(st.data_dir.join("sync.json"), serde_json::to_string_pretty(&def).unwrap_or_default());
+    if let Err(e) = crate::util::write_atomic(&st.data_dir.join("sync.json"), serde_json::to_string_pretty(&def).unwrap_or_default().as_bytes()) {
+        tracing::error!("persist sync.json failed: {}", e);
+    }
     let map: HashMap<u16, SyncState> = st.sync_ports.read().await.clone();
     for (port, s) in map {
-        let _ = std::fs::write(st.data_dir.join(format!("sync-{}.json", port)), serde_json::to_string_pretty(&s).unwrap_or_default());
+        let path = st.data_dir.join(format!("sync-{}.json", port));
+        if let Err(e) = crate::util::write_atomic(&path, serde_json::to_string_pretty(&s).unwrap_or_default().as_bytes()) {
+            tracing::error!("persist {} failed: {}", path.display(), e);
+        }
     }
 }
 
@@ -385,6 +396,7 @@ pub async fn start_port(st: &Arc<AppState>, dbs: Option<Vec<String>>, port: Opti
         want = user_databases_port(st, port).await?;
     }
     if want.is_empty() { return Err("没有可同步的用户数据库（可先建库或指定库名）".into()); }
+    if want.iter().any(|d| !crate::util::valid_db_name(d)) { return Err("数据库名称非法".into()); }
     if meta.log_sec == 0 { meta.log_sec = 5; }
     if meta.sync_dbs.is_empty() {
         meta.sync_dbs = want.clone();
@@ -580,7 +592,7 @@ pub async fn set_config(st: &Arc<AppState>, port: Option<u16>, dbs: Option<Vec<S
     let p = match port { Some(p) if p != 0 => p, _ => local_port(st).await };
     reset_track_port(p);
     if let Some(v) = dbs {
-        let v: Vec<String> = v.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        let v: Vec<String> = v.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && crate::util::valid_db_name(x)).collect();
         mutate(st, p, |s| {
             s.databases = v.clone();
             s.db = v.first().cloned().unwrap_or_default();
@@ -867,26 +879,40 @@ async fn fetch_manifest(ip: &str, agent_port: u16, db: &str, lead_port: u16) -> 
 }
 
 async fn download(ip: &str, agent_port: u16, db: &str, name: &str, dest: &Path, lead_port: u16, epoch: i64) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
     let client = crate::security::https_builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
     let host = if ip == local_ip() { "127.0.0.1" } else { ip };
-    let mut buf: Vec<u8> = Vec::new();
+    if let Some(p) = dest.parent() { let _ = std::fs::create_dir_all(p); }
+    let mut file = std::fs::File::create(dest).map_err(|e| format!("创建 {} 失败：{}", dest.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
     let mut off = 0u64;
     loop {
         let v: Value = client.post(format!("https://{}:{}/rpc", host, agent_port))
             .json(&json!({"method":"sync.file","params":{"db":db,"dbPort":lead_port,"name":name,"offset":off,"len":CHUNK}}))
             .send().await.map_err(|e| format!("下载 {} 失败：{}", name, e))?
             .json().await.map_err(|e| e.to_string())?;
-        if let Some(err) = v.get("error").and_then(|x| x.as_str()) { return Err(err.to_string()); }
+        if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+            drop(file); let _ = std::fs::remove_file(dest);
+            return Err(err.to_string());
+        }
         let r = v.get("result").cloned().unwrap_or(v);
         let chunk = crate::util::decode_b64(r.get("data").and_then(|x| x.as_str()).unwrap_or(""))?;
         if chunk.is_empty() { break; }
+        file.write_all(&chunk).map_err(|e| format!("写入 {} 失败：{}", dest.display(), e))?;
+        hasher.update(&chunk);
+        total += chunk.len() as u64;
         off += chunk.len() as u64;
-        buf.extend_from_slice(&chunk);
         if r.get("eof").and_then(|x| x.as_bool()).unwrap_or(true) { break; }
     }
-    if buf.is_empty() { return Err(format!("下载 {} 得到空文件", name)); }
-    if let Some(p) = dest.parent() { let _ = std::fs::create_dir_all(p); }
-    std::fs::write(dest, &buf).map_err(|e| format!("写入 {} 失败：{}", dest.display(), e))?;
+    file.flush().map_err(|e| format!("刷新 {} 失败：{}", dest.display(), e))?;
+    drop(file);
+    if total == 0 {
+        let _ = std::fs::remove_file(dest);
+        return Err(format!("下载 {} 得到空文件", name));
+    }
+    let _digest = hasher.finalize();
     if epoch > 0 {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(epoch as u64);
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(dest) {

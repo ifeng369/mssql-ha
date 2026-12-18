@@ -90,7 +90,7 @@ pub fn claim(key: &str, cluster_id: &str, cluster_name: &str, node_ip: &str, age
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let p = file_for(key);
     let tmp = p.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&owner).unwrap_or_default()).map_err(|e| e.to_string())?;
+    crate::util::write_atomic(&tmp, serde_json::to_string_pretty(&owner).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
     Ok(owner)
 }

@@ -87,7 +87,7 @@ function needUpdate(n: HaNode): boolean {
 
 function normalizeAsset(a: UpdateAsset | null | undefined): UpdateAsset | null {
   if (!a) return null;
-  return { ...a, name: a.name || a.file || '', size: Number(a.size) || 0 };
+  return { ...a, name: a.name || a.file || '', size: Number(a.size) || 0, signature: a.signature || '' };
 }
 
 function normalizeCheck(raw: UpdateCheck): UpdateCheck {
@@ -169,7 +169,7 @@ async function updateConsoleNow(a: UpdateAsset) {
   consoleBusy.value = true;
   try {
     // 下载验包和自动卸载/安装/重启都交给本机 helper，成功后本进程退出
-    await api.updateConsole(a.url, a.sha256, a.name, proxy.value.trim(), proxyType.value);
+    await api.updateConsole(a.url, a.sha256, a.name, proxy.value.trim(), proxyType.value, a.signature || '');
     MessagePlugin.success('更新包已校验，正在自动卸载、安装并启动新版本');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
@@ -259,8 +259,8 @@ async function updateAgents() {
         continue;
       }
       log(`下载 ${platform} 平台的 agent 与 updater 更新包…`);
-      const fa = await api.updateFetch(assets.agent.url, safeName(assets.agent.name), assets.agent.sha256, proxy.value.trim(), proxyType.value);
-      const fu = await api.updateFetch(assets.updater.url, safeName(assets.updater.name), assets.updater.sha256, proxy.value.trim(), proxyType.value);
+      const fa = await api.updateFetch(assets.agent.url, safeName(assets.agent.name), assets.agent.sha256, proxy.value.trim(), proxyType.value, assets.agent.signature || '');
+      const fu = await api.updateFetch(assets.updater.url, safeName(assets.updater.name), assets.updater.sha256, proxy.value.trim(), proxyType.value, assets.updater.signature || '');
       const agentChunks = await readAll(fa.file);
       const updaterChunks = await readAll(fu.file);
       prepared.set(platform, { agent: assets.agent, updater: assets.updater, agentChunks, updaterChunks });
@@ -285,7 +285,7 @@ async function updateAgents() {
           const stU = await api.updateStatus();
           let applyErr: unknown = null;
           try {
-            await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256);
+            await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256, bundle.agent.signature || '', bundle.updater.signature || '');
           } catch (e) {
             // apply 会让被更新进程退出，RPC 连接重置属于预期，最终以重启后的版本为准
             applyErr = e;
@@ -334,7 +334,7 @@ async function updateAgents() {
         <t-input
           v-model="proxy"
           class="proxy-input"
-          placeholder="代理地址（可选，如 http://127.0.0.1:7890 或 https://ghproxy.net/）"
+          placeholder="代理地址（可选，如 https://127.0.0.1:7890 或 https://ghproxy.net/）"
           clearable
           :disabled="checking"
           @enter="doCheck()"

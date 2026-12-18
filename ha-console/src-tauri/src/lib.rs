@@ -158,9 +158,9 @@ fn update_http_client(proxy: Option<&str>, proxy_type: Option<&str>, timeout_sec
         if p.len() > 512 || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("HTTP 代理地址非法：不能包含空白或控制字符".into());
         }
-        let addr = if p.contains("://") { p.to_string() } else { format!("http://{}", p) };
-        if !(addr.starts_with("http://") || addr.starts_with("https://")) {
-            return Err("HTTP 代理仅支持 http:// 或 https://".into());
+        let addr = if p.contains("://") { p.to_string() } else { format!("https://{}", p) };
+        if !addr.starts_with("https://") {
+            return Err("HTTP 代理仅支持 https:// 地址".into());
         }
         b = b.proxy(reqwest::Proxy::all(&addr).map_err(|e| format!("HTTP 代理地址非法：{e}"))?);
     }
@@ -168,9 +168,33 @@ fn update_http_client(proxy: Option<&str>, proxy_type: Option<&str>, timeout_sec
 }
 
 /// 控制端联网下载更新包（Agent 不主动访问更新源），校验 SHA256 后缓存到控制端临时目录
+fn require_sha256(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("缺少有效的 SHA256，拒绝更新".into());
+    }
+    Ok(t.to_ascii_lowercase())
+}
+
+fn hash_file_streaming(path: &std::path::Path) -> Result<(String, u64), String> {
+    use std::io::Read;
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("打开更新包失败：{e}"))?;
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取更新包失败：{e}"))?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Ok((format!("{:x}", h.finalize()), size))
+}
+
 #[tauri::command]
-async fn update_fetch(url: String, name: String, sha256: String, proxy: Option<String>, proxy_type: Option<String>) -> Result<Value, String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) { return Err("更新地址非法".into()); }
+async fn update_fetch(url: String, name: String, sha256: String, proxy: Option<String>, proxy_type: Option<String>, signature: String) -> Result<Value, String> {
+    let expect_sha = require_sha256(&sha256)?;
+    if !url.starts_with("https://") { return Err("更新地址仅支持 https://".into()); }
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") || name.len() > 128 {
         return Err("更新包文件名非法".into());
     }
@@ -191,16 +215,19 @@ async fn update_fetch(url: String, name: String, sha256: String, proxy: Option<S
     }
     file.flush().await.ok();
     drop(file);
-    let bytes = std::fs::read(&target).map_err(|e| format!("读取更新包失败：{e}"))?;
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    let digest = format!("{:x}", h.finalize());
-    if !sha256.trim().is_empty() && !digest.eq_ignore_ascii_case(sha256.trim()) {
+    let (digest, size) = hash_file_streaming(&target)?;
+    if !digest.eq_ignore_ascii_case(&expect_sha) {
         let _ = std::fs::remove_file(&target);
         return Err("更新包 SHA256 校验失败".into());
     }
-    Ok(serde_json::json!({ "file": target.to_string_lossy(), "name": name, "size": bytes.len(), "sha256": digest }))
+    match security::verify_signature(&target, &signature) {
+        Ok(true) => {}
+        _ => {
+            let _ = std::fs::remove_file(&target);
+            return Err("更新包 Ed25519 签名校验失败".into());
+        }
+    }
+    Ok(serde_json::json!({ "file": target.to_string_lossy(), "name": name, "size": size, "sha256": digest }))
 }
 
 /// 读取控制端缓存更新包分片，供控制端向所有 Agent 被动分发
@@ -325,11 +352,12 @@ fn dirs_local_appdata() -> Option<std::path::PathBuf> {
 /// 不用 PS 等待脚本：安装器是独立进程，本进程退出后它才接管，不存在“自己替换自己”的竞态，也不怕 AV/执行策略拦截。
 /// 发布资产建议用安装器（.exe）；若资产本身就是绿色版主程序，拉起后即以新版本运行。
 #[tauri::command]
-async fn update_console(url: String, sha256: String, name: String, proxy: Option<String>, proxy_type: Option<String>) -> Result<String, String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("更新地址非法".into());
+async fn update_console(url: String, sha256: String, name: String, proxy: Option<String>, proxy_type: Option<String>, signature: String) -> Result<String, String> {
+    let expect_sha = require_sha256(&sha256)?;
+    if !url.starts_with("https://") {
+        return Err("更新地址仅支持 https://".into());
     }
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") || name.len() > 128 {
         return Err("文件名非法".into());
     }
     let dir = std::env::temp_dir().join("mssqlha-console-update");
@@ -353,18 +381,18 @@ async fn update_console(url: String, sha256: String, name: String, proxy: Option
     }
     file.flush().await.ok();
     drop(file);
-    if !sha256.trim().is_empty() {
-        let bytes = std::fs::read(&target).map_err(|e| format!("读取更新包失败：{e}"))?;
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(&bytes);
-        let digest = format!("{:x}", h.finalize());
-        if !digest.eq_ignore_ascii_case(sha256.trim()) {
+    let (digest, _) = hash_file_streaming(&target)?;
+    if !digest.eq_ignore_ascii_case(&expect_sha) {
+        let _ = std::fs::remove_file(&target);
+        return Err("控制端更新包 SHA256 校验失败".into());
+    }
+    match security::verify_signature(&target, &signature) {
+        Ok(true) => {}
+        _ => {
             let _ = std::fs::remove_file(&target);
-            return Err("控制台更新包 SHA256 校验失败".into());
+            return Err("控制端更新包 Ed25519 签名校验失败".into());
         }
     }
-    // 安装器不能直接拉起（会弹人工安装向导）：复制当前程序为临时 helper，由它等旧进程退出后静默卸载/安装/启动。
     #[cfg(windows)]
     {
         let current = std::env::current_exe().map_err(|e| format!("定位当前控制端失败：{e}"))?;

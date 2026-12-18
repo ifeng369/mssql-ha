@@ -161,7 +161,7 @@ function openCreate() {
 function doCreate() {
   const name = fName.value.trim();
   if (!name) { MessagePlugin.warning('请输入集群名称'); return; }
-  if (fPass.value.length < 4) { MessagePlugin.warning('密码至少 4 位'); return; }
+  if (fPass.value.length < 12) { MessagePlugin.warning('密码至少 12 位'); return; }
   if (fPass.value !== fConfirm.value) { MessagePlugin.warning('两次输入的密码不一致'); return; }
   // 不绑定节点：先落成本地草稿，管理页再「加入节点」把名称/密码同步给第一台节点
   const draft: DraftCluster = { name, pass: fPass.value, createdAt: Date.now() };
@@ -223,7 +223,7 @@ onMounted(() => { void scanVip(); });
         <div class="form-back"><t-link theme="primary" hover="color" @click="backToList">返回</t-link></div>
         <div class="form-title" style="margin-top:-6px;margin-bottom:10px">新建集群</div>
         <t-input ref="nameInput" v-model="fName" placeholder="集群名称，如 prod-mssql" class="form-field" @enter="doCreate" />
-        <t-input v-model="fPass" type="password" placeholder="集群密码（至少 4 位）" class="form-field" @enter="doCreate" />
+        <t-input v-model="fPass" type="password" placeholder="集群密码（至少 12 位）" class="form-field" @enter="doCreate" />
         <t-input v-model="fConfirm" type="password" placeholder="重复密码" class="form-field" @enter="doCreate" />
         <t-button theme="primary" block :loading="busy" @click="doCreate">创建集群</t-button>
       </div>

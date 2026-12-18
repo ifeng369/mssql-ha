@@ -248,6 +248,9 @@ pub struct ClusterMeta {
     pub cluster_name: String,
     #[serde(default)]
     pub password_hash: String,
+    /// 随机 RPC token 密钥（与口令哈希分离；旧集群为空时回退旧派生）
+    #[serde(default)]
+    pub token_secret: String,
     #[serde(default)]
     pub vip_rw: String,
     #[serde(default)]

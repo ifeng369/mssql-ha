@@ -16,7 +16,9 @@ pub fn load_accounts(st: &AppState) -> Vec<ClusterAccount> {
 }
 
 pub fn save_accounts(st: &AppState, list: &[ClusterAccount]) {
-    let _ = std::fs::write(st.data_dir.join("accounts.json"), serde_json::to_string_pretty(list).unwrap_or_default());
+    if let Err(e) = crate::util::write_atomic(&st.data_dir.join("accounts.json"), serde_json::to_string_pretty(list).unwrap_or_default().as_bytes()) {
+        tracing::error!("save accounts failed: {}", e);
+    }
 }
 
 pub fn upsert_account(st: &AppState, item: &ClusterAccount) {

@@ -41,7 +41,7 @@ export async function mockCall(method: string, params: any): Promise<any> {
       return cluster;
     case 'cluster.create':
       if (!params?.name) throw new Error('请输入集群名称');
-      if (String(params?.password ?? '').length < 4) throw new Error('密码至少4位');
+      if (String(params?.password ?? '').length < 12) throw new Error('密码至少12位');
       cluster = { ...cluster, clusterId: params.name, clusterName: params.name, hasPassword: true };
       return cluster;
     case 'cluster.verifyNode': {
@@ -52,7 +52,7 @@ export async function mockCall(method: string, params: any): Promise<any> {
       return { node: cluster.nodes.find((n) => n.ip === ip), mssql: checks, dbRunning: true };
     }
     case 'cluster.auth':
-      if (String(params?.password ?? '').length < 4) throw new Error('集群密码错误');
+      if (String(params?.password ?? '').length < 12) throw new Error('集群密码错误');
       return { ok: true };
     case 'cluster.scanLan': {
       await delay(1500); // 演示也模拟真实扫网段耗时，否则 loading 一闪而过看不见

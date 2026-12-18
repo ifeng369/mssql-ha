@@ -42,8 +42,12 @@ fn load_pins() -> HashMap<String, String> {
 }
 
 fn save_pins(pins: &HashMap<String, String>) {
-    if let Ok(s) = serde_json::to_string(pins) {
-        let _ = std::fs::write(pins_path(), s);
+    if let Ok(s) = serde_json::to_string_pretty(pins) {
+        let p = pins_path();
+        let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -64,10 +68,19 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         let fp = hex(Sha256::digest(end_entity.as_ref()).as_slice());
         let key = format!("{:?}", server_name);
         let mut pins = self.pins.lock().unwrap();
-        if pins.get(&key).map(String::as_str) != Some(fp.as_str()) {
-            // shortcut: VIP 漂移到不同节点会更换自签证书，自动重钉；升级为集群共享证书/CA 后再收紧
-            pins.insert(key, fp);
-            save_pins(&pins);
+        match pins.get(&key) {
+            Some(prev) if prev.as_str() == fp.as_str() => {}
+            Some(_) => {
+                return Err(rustls::Error::General(format!(
+                    "TLS 证书指纹变化，拒绝连接 {}（如确认节点重装，请删除 {} 后重连）",
+                    key,
+                    pins_path().display()
+                )));
+            }
+            None => {
+                pins.insert(key, fp);
+                save_pins(&pins);
+            }
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -101,6 +114,50 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+const PUBLISH_PUBKEY: [u8; 32] = [
+    0xef, 0x89, 0x70, 0xcb, 0x12, 0x6a, 0xca, 0x6e, 0x82, 0x7d, 0x4c, 0xc6, 0x39, 0x54, 0x0a, 0x61,
+    0x01, 0xf2, 0x55, 0x2e, 0x36, 0x80, 0xcb, 0xea, 0xc0, 0x41, 0xec, 0x31, 0xfa, 0x7c, 0x0a, 0x3e,
+];
+
+fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("打开文件失败：{}", e))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取文件失败：{}", e))?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 { return Err("十六进制长度非法".into()); }
+    (0..s.len()).step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "十六进制非法".to_string()))
+        .collect()
+}
+
+pub fn verify_signature(file: &std::path::Path, sig_hex: &str) -> Result<bool, String> {
+    let sig_hex = sig_hex.trim();
+    if sig_hex.is_empty() { return Err("更新包缺少 Ed25519 签名，拒绝".into()); }
+    if sig_hex.len() != 128 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("签名长度或格式非法".into());
+    }
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let sig_bytes: Vec<u8> = (0..sig_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16))
+        .collect::<Result<_, _>>()
+        .map_err(|_| "签名十六进制非法".to_string())?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|e| format!("签名格式非法：{}", e))?;
+    let vk = VerifyingKey::from_bytes(&PUBLISH_PUBKEY).map_err(|e| format!("公钥非法：{}", e))?;
+    let hex_digest = sha256_file_hex(file)?;
+    let digest: [u8; 32] = hex_decode(&hex_digest)?.try_into().map_err(|_| "摘要长度非法".to_string())?;
+    Ok(vk.verify(&digest, &sig).is_ok())
 }
 
 fn hex(bytes: &[u8]) -> String {

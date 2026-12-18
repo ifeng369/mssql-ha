@@ -210,6 +210,7 @@ export interface UpdateAsset {
   url: string;
   size: number;
   sha256: string;
+  signature?: string;
 }
 
 /** 单个平台（windows/linux）的 agent 与 updater 更新包 */

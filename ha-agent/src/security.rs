@@ -9,47 +9,46 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
-use crate::util::sha256_hex;
+use crate::util::{sha256_file, sha256_hex};
 
 // ---------------------------------------------------------------------------
 // 1. RPC 鉴权 token
 // ---------------------------------------------------------------------------
 
-/// 由集群共享口令哈希派生 RPC token；集群内各节点/控制台口令一致即可互认。
-pub fn rpc_token(password_hash: &str) -> String {
-    sha256_hex(&format!("mssqlha-rpc-token|{}", password_hash))
+/// 由集群共享随机密钥派生 RPC token（不再直接使用落盘口令哈希）。
+pub fn rpc_token(secret: &str) -> String {
+    sha256_hex(&format!("mssqlha-rpc-token|{}", secret))
 }
 
-/// 引导/发现阶段必须允许匿名调用，否则无法组建或加入集群。
+/// 引导/发现阶段必须允许匿名调用，否则无法组建或加入集群；只保留最小集合。
 pub fn is_public_method(m: &str) -> bool {
     matches!(
         m,
         "app.info"
             | "cluster.probe"
-            | "cluster.discover"
             | "cluster.discovery"
-            | "cluster.scanLan"
             | "cluster.scanJoinable"
             | "cluster.auth"
             | "cluster.create"
-            | "cluster.verifySelf"
-            | "cluster.verifyNode"
     )
 }
 
 /// 构造带 TOFU pin 的 HTTPS 客户端，供所有出站 RPC 使用。
-fn password_hash_of(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("cluster.json")).ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("passwordHash").or_else(|| v.get("password_hash")).and_then(|x| x.as_str()).map(|x| x.to_string()))
-        .unwrap_or_default()
+fn rpc_secret_of(dir: &Path) -> String {
+    let v = std::fs::read_to_string(dir.join("cluster.json")).ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let Some(v) = v else { return String::new(); };
+    let secret = v.get("tokenSecret").or_else(|| v.get("token_secret")).and_then(|x| x.as_str()).unwrap_or("");
+    if !secret.is_empty() { return secret.to_string(); }
+    // 兼容旧集群：尚未同步随机 tokenSecret 时退回旧口令哈希派生
+    v.get("passwordHash").or_else(|| v.get("password_hash")).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
 /// 预配置的 HTTPS ClientBuilder：TOFU pin + 默认注入集群 RPC token。
 /// 所有出站 RPC 都用此构造，调用点只需改 URL 为 https 并换掉 reqwest::Client::builder()。
 pub fn https_client_builder(dir: &Path) -> reqwest::ClientBuilder {
     let mut headers = reqwest::header::HeaderMap::new();
-    let ph = password_hash_of(dir);
+    let ph = rpc_secret_of(dir);
     if !ph.is_empty() {
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&auth_header_value(&ph)) {
             headers.insert(reqwest::header::AUTHORIZATION, v);
@@ -156,11 +155,18 @@ pub fn redact(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// 追加一条审计记录。格式：time\tactor\taction\ttarget\tresult\tprevHash\thash
+/// 超过 5MB 自动轮转为 audit.log.1，哈希链跨轮转继续。
 pub fn audit_append(dir: &Path, action: &str, actor: &str, target: &str, result: &str) {
     let path = dir.join("audit.log");
+    let rotated = dir.join("audit.log.1");
+    if std::fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&path, &rotated);
+    }
     let prev = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| s.lines().last().map(|l| l.to_string()))
+        .or_else(|| std::fs::read_to_string(&rotated).ok().and_then(|s| s.lines().last().map(|l| l.to_string())))
         .and_then(|l| l.split('\t').last().map(|h| h.to_string()))
         .unwrap_or_else(|| "0".repeat(64));
     let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -203,20 +209,18 @@ pub fn discover_encrypt(plain: &str) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 // 5. 更新包 Ed25519 验签框架
 // ---------------------------------------------------------------------------
-// shortcut: 内置开发公钥；外部 latest.json 未带 signature 时“放行并告警”，不破坏现有更新源。
-//           接入正式签名时把 PUBLISH_PUBKEY 替换为发布方公钥并要求必带签名。
+// 发布签名公钥（Ed25519）；release workflow 用仓库 Secret UPDATE_SIGNING_KEY 对应私钥签名。
 
 const PUBLISH_PUBKEY: [u8; 32] = [
-    0xd7, 0x5a, 0x1c, 0x3b, 0x92, 0x6e, 0x4f, 0x80, 0xa1, 0x22, 0x0d, 0x33, 0x45, 0x77, 0x88,
-    0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
-    0x10, 0x32,
+    0xef, 0x89, 0x70, 0xcb, 0x12, 0x6a, 0xca, 0x6e, 0x82, 0x7d, 0x4c, 0xc6, 0x39, 0x54, 0x0a, 0x61,
+    0x01, 0xf2, 0x55, 0x2e, 0x36, 0x80, 0xcb, 0xea, 0xc0, 0x41, 0xec, 0x31, 0xfa, 0x7c, 0x0a, 0x3e,
 ];
 
-/// 验证文件签名。sig_hex 为空 → Ok(false) 表示“无签名”（调用方按策略放行+告警）。
+/// 验证文件签名；签名为空或校验失败一律返回 Err（强制签名）。
 pub fn verify_signature(file: &Path, sig_hex: &str) -> Result<bool, String> {
     let sig_hex = sig_hex.trim();
     if sig_hex.is_empty() {
-        return Ok(false);
+        return Err("更新包缺少 Ed25519 签名，拒绝".into());
     }
     if sig_hex.len() != 128 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("签名长度或格式非法（应为 128 位十六进制）".into());
@@ -232,10 +236,9 @@ pub fn verify_signature(file: &Path, sig_hex: &str) -> Result<bool, String> {
     }
     let sig = Signature::from_slice(&sig_bytes).map_err(|e| format!("签名格式非法：{}", e))?;
     let vk = VerifyingKey::from_bytes(&PUBLISH_PUBKEY).map_err(|e| format!("公钥非法：{}", e))?;
-    let bytes = std::fs::read(file).map_err(|e| format!("读取更新包失败：{}", e))?;
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    let digest = h.finalize();
+    let hex_digest = sha256_file(file)?;
+    let digest = crate::util::decode_hex(&hex_digest)?;
+    let digest: [u8; 32] = digest.try_into().map_err(|_| "摘要长度非法".to_string())?;
     Ok(vk.verify(&digest, &sig).is_ok())
 }
 
@@ -264,8 +267,8 @@ pub fn load_or_create_identity(dir: &Path, mut sans: Vec<String>) -> Result<(Str
     let cert = params.self_signed(&key_pair).map_err(|e| format!("生成证书失败：{}", e))?;
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
-    std::fs::write(&cert_path, cert_pem.as_bytes()).map_err(|e| format!("写证书失败：{}", e))?;
-    std::fs::write(&key_path, key_pem.as_bytes()).map_err(|e| format!("写私钥失败：{}", e))?;
+    crate::util::write_atomic(&cert_path, cert_pem.as_bytes()).map_err(|e| format!("write cert failed: {}", e))?;
+    crate::util::write_atomic(&key_path, key_pem.as_bytes()).map_err(|e| format!("write key failed: {}", e))?;
     Ok((cert_pem, key_pem))
 }
 
@@ -288,21 +291,23 @@ pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConf
     Ok(cfg)
 }
 
-/// TOFU pin：首次保存；节点重装/VIP 漂移导致证书轮换时自动更新（后续可换集群共享 CA 收紧）。
+/// TOFU pin：首次连接保存；已存在 pin 且指纹不一致时拒绝连接，不自动覆盖。
 fn trust_pin(
     pins: &mut std::collections::HashMap<String, String>,
     key: &str,
     fp: &str,
     path: &std::path::Path,
-) -> bool {
-    if pins.get(key).map(|s| s == fp).unwrap_or(false) {
-        return false;
+) -> Result<bool, String> {
+    if let Some(prev) = pins.get(key) {
+        if prev == fp {
+            return Ok(false);
+        }
+        return Err(format!("TLS 证书指纹变化，拒绝连接 {}（如确认节点重装，请删除 {} 后重连）", key, path.display()));
     }
     pins.insert(key.to_string(), fp.to_string());
-    if let Ok(mut f) = std::fs::File::create(path) {
-        let _ = serde_json::to_writer(&mut f, &*pins);
-    }
-    true
+    let json = serde_json::to_string_pretty(&*pins).map_err(|e| e.to_string())?;
+    crate::util::write_atomic(path, json.as_bytes())?;
+    Ok(true)
 }
 
 #[derive(Debug)]
@@ -324,12 +329,13 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         let fp = crate::util::hex_encode(Sha256::digest(end_entity.as_ref()));
         let key = format!("{:?}", server_name);
         let mut pins = self.pins.lock().map_err(|_| rustls::Error::General("pin 锁失败".into()))?;
-        let prev = pins.get(&key).cloned();
-        if prev.as_deref() != Some(fp.as_str()) {
-            if prev.is_some() {
-                tracing::warn!("TLS 证书指纹变化，自动重钉：{}", key);
+        match trust_pin(&mut pins, &key, &fp, &self.path) {
+            Ok(true) => tracing::info!("TLS 首次信任并记录证书指纹：{}", key),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("{}", e);
+                return Err(rustls::Error::General(e));
             }
-            trust_pin(&mut pins, &key, &fp, &self.path);
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -357,7 +363,7 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
     }
 }
 
-/// 客户端 TLS 配置：TOFU pin。首次连接记录证书指纹；证书轮换时自动重钉。
+/// 客户端 TLS 配置：TOFU pin。首次连接记录证书指纹；后续证书变化拒绝连接。
 pub fn tls_client_config(dir: &Path) -> rustls::ClientConfig {
     let path = dir.join("tls-pins.json");
     let pins: HashMap<String, String> = std::fs::read_to_string(&path)
@@ -399,21 +405,21 @@ mod tests {
         let p = std::path::Path::new("not-read-for-invalid-signature");
         assert!(verify_signature(p, "abc").is_err());
         assert!(verify_signature(p, "zz").is_err());
-        assert_eq!(verify_signature(p, "").unwrap(), false);
+        assert!(verify_signature(p, "").is_err());
     }
 
     #[test]
-    fn trust_pin_updates_changed_fingerprint() {
+    fn trust_pin_rejects_changed_fingerprint() {
         let path = std::env::temp_dir().join(format!("mssqlha-pin-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
         let mut pins = HashMap::new();
-        assert!(trust_pin(&mut pins, "node", "old", &path));
+        assert_eq!(trust_pin(&mut pins, "node", "old", &path).unwrap(), true);
         assert_eq!(pins.get("node").map(String::as_str), Some("old"));
         assert!(std::fs::read_to_string(&path).unwrap().contains("old"));
-        assert!(trust_pin(&mut pins, "node", "new", &path));
-        assert_eq!(pins.get("node").map(String::as_str), Some("new"));
-        assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
-        assert!(!trust_pin(&mut pins, "node", "new", &path));
-        assert!(std::fs::read_to_string(&path).unwrap().contains("new"));
+        assert!(trust_pin(&mut pins, "node", "new", &path).is_err());
+        assert_eq!(pins.get("node").map(String::as_str), Some("old"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("new"));
+        assert_eq!(trust_pin(&mut pins, "node", "old", &path).unwrap(), false);
         let _ = std::fs::remove_file(path);
     }
 }

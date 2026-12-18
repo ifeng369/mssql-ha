@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,14 +64,7 @@ fn sha256_cached(p: &Path) -> String {
     if let Ok(g) = cache.lock() {
         if let Some((s, m, h)) = g.get(&key) { if *s == size && *m == mtime { return h.clone(); } }
     }
-    let h = match fs::read(p) {
-        Ok(b) => {
-            let mut h = Sha256::new();
-            h.update(&b);
-            format!("{:x}", h.finalize())
-        }
-        Err(_) => String::new(),
-    };
+    let h = crate::util::sha256_file(p).unwrap_or_default();
     if let Ok(mut g) = cache.lock() { g.insert(key, (size, mtime, h.clone())); }
     h
 }
@@ -187,11 +181,19 @@ fn chain_status(c: &SyncChain) -> RestoreSource {
 /// 本地可恢复源（按实例端口 + 库）
 pub async fn catalog(st: &Arc<AppState>) -> Value {
     let files = list_files(st).await;
-    let sources: Vec<RestoreSource> = scan_sync_chains(st).iter().map(chain_status).collect();
+    let st2 = Arc::clone(st);
+    let sources: Vec<RestoreSource> = tokio::task::spawn_blocking(move || {
+        scan_sync_chains(&st2).iter().map(chain_status).collect()
+    }).await.unwrap_or_default();
     json!({ "files": files, "sources": sources })
 }
 
 pub async fn list_files(st: &Arc<AppState>) -> Vec<BackupFileInfo> {
+    let st = Arc::clone(st);
+    tokio::task::spawn_blocking(move || list_files_blocking(&st)).await.unwrap_or_default()
+}
+
+fn list_files_blocking(st: &Arc<AppState>) -> Vec<BackupFileInfo> {
     let mut out = Vec::new();
     let local = local_ip();
     let mut presence = HashMap::new();
@@ -317,15 +319,27 @@ fn find_file_by_name(st: &AppState, name: &str, port: Option<u16>, db: Option<&s
     None
 }
 
-pub async fn download(st: &Arc<AppState>, name: &str, port: Option<u16>, db: Option<&str>) -> Result<Value, String> {
+pub async fn download(st: &Arc<AppState>, name: &str, port: Option<u16>, db: Option<&str>, offset: Option<u64>, len: Option<u64>) -> Result<Value, String> {
+    if let Some(d) = db { if !crate::util::valid_db_name(d) { return Err("数据库名非法".into()); } }
     let Some((path, info)) = find_file_by_name(st, name, port, db) else { return Err(format!("备份文件不存在：{}", name)); };
-    let bytes = fs::read(&path).map_err(|e| format!("读取备份文件失败：{}", e))?;
+    use std::io::{Seek, SeekFrom};
+    let total = file_size(&path);
+    let off = offset.unwrap_or(0).min(total);
+    let want = len.unwrap_or(1 << 20).clamp(1, 4 << 20) as usize;
+    let mut f = fs::File::open(&path).map_err(|e| format!("读取备份文件失败：{}", e))?;
+    f.seek(SeekFrom::Start(off)).map_err(|e| format!("定位备份文件失败：{}", e))?;
+    let mut buf = vec![0u8; want];
+    let n = f.read(&mut buf).map_err(|e| format!("读取备份文件失败：{}", e))?;
+    buf.truncate(n);
+    let eof = off + n as u64 >= total;
     Ok(json!({
-        "name": info.name, "size": bytes.len(), "sha256": info.sha256, "base64": crate::rpc::b64_encode(&bytes),
+        "name": info.name, "size": n, "total": total, "sha256": info.sha256,
+        "base64": crate::rpc::b64_encode(&buf), "eof": eof,
     }))
 }
 
 pub async fn delete_file(st: &Arc<AppState>, name: &str, port: Option<u16>, db: Option<&str>) -> Result<Value, String> {
+    if let Some(d) = db { if !crate::util::valid_db_name(d) { return Err("数据库名非法".into()); } }
     let Some((path, info)) = find_file_by_name(st, name, port, db) else { return Err(format!("备份文件不存在：{}", name)); };
     if info.protected { return Err("该文件属于当前可用备份链或最新手工备份，受保护不可删除".into()); }
     if !path.starts_with(&st.data_dir) { return Err("非法文件路径".into()); }
@@ -336,6 +350,7 @@ pub async fn delete_file(st: &Arc<AppState>, name: &str, port: Option<u16>, db: 
 
 /// 手工完整备份（COPY_ONLY，不破坏日志传送链），写入独立 backups 目录
 pub async fn run_backup(st: &Arc<AppState>, port: u16, db: &str, kind: &str) -> Result<Value, String> {
+    if !crate::util::valid_db_name(db) { return Err("数据库名非法".into()); }
     let kind = if kind.trim().is_empty() { "FULL".to_string() } else { kind.trim().to_ascii_uppercase() };
     if kind != "FULL" { return Err("当前备份引擎暂支持 FULL（COPY_ONLY）手工备份".into()); }
     let local = sync::local_ports(st).await;
@@ -389,7 +404,8 @@ pub async fn backup_push(st: &Arc<AppState>, params: &Value) -> Result<Value, St
     let sha = params.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
     let upload_id = params.get("uploadId").and_then(|v| v.as_str()).unwrap_or(sha);
     let chunk_b64 = params.get("chunk").and_then(|v| v.as_str()).unwrap_or("");
-    if !valid_file(name) || db.is_empty() || port == 0 || total == 0 || upload_id.is_empty() || index >= total {
+    let upload_ok = !upload_id.is_empty() && upload_id.len() <= 128 && upload_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid_file(name) || !crate::util::valid_db_name(db) || port == 0 || total == 0 || total > 100_000 || !upload_ok || index >= total {
         return Err("backup.push 参数非法".into());
     }
     let chunk = crate::util::decode_b64(chunk_b64).map_err(|e| format!("分片解码失败：{}", e))?;
@@ -397,12 +413,27 @@ pub async fn backup_push(st: &Arc<AppState>, params: &Value) -> Result<Value, St
     fs::create_dir_all(&tmp).map_err(|e| format!("创建临时目录失败：{}", e))?;
     fs::write(tmp.join(format!("{:05}", index)), &chunk).map_err(|e| format!("写入分片失败：{}", e))?;
     if index + 1 < total { return Ok(json!({ "ok": true, "done": false })); }
-    let mut all = Vec::new();
-    for i in 0..total {
-        let part = fs::read(tmp.join(format!("{:05}", i))).map_err(|e| format!("读取分片失败：{}", e))?;
-        all.extend_from_slice(&part);
+    let merged = tmp.join("merged.tmp");
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    {
+        let out = fs::File::create(&merged).map_err(|e| format!("创建合并文件失败：{}", e))?;
+        let mut w = BufWriter::with_capacity(256 * 1024, out);
+        let mut buf = vec![0u8; 256 * 1024];
+        for i in 0..total {
+            let mut f = fs::File::open(tmp.join(format!("{:05}", i))).map_err(|e| format!("读取分片失败：{}", e))?;
+            loop {
+                let n = f.read(&mut buf).map_err(|e| format!("读取分片失败：{}", e))?;
+                if n == 0 { break; }
+                hasher.update(&buf[..n]);
+                w.write_all(&buf[..n]).map_err(|e| format!("写入备份失败：{}", e))?;
+                written += n as u64;
+            }
+        }
+        w.flush().map_err(|e| format!("写入备份失败：{}", e))?;
+        w.into_inner().map_err(|e| format!("写入备份失败：{}", e))?.sync_all().ok();
     }
-    let digest = format!("{:x}", Sha256::digest(&all));
+    let digest = format!("{:x}", hasher.finalize());
     if !sha.is_empty() && !digest.eq_ignore_ascii_case(sha) {
         let _ = fs::remove_dir_all(&tmp);
         return Err("备份分片 SHA256 校验失败".into());
@@ -410,10 +441,10 @@ pub async fn backup_push(st: &Arc<AppState>, params: &Value) -> Result<Value, St
     let dest_dir = st.data_dir.join("backups").join(format!("p{}", port)).join(db);
     fs::create_dir_all(&dest_dir).map_err(|e| format!("创建备份目录失败：{}", e))?;
     let dest = dest_dir.join(name);
-    fs::write(&dest, &all).map_err(|e| format!("写入备份失败：{}", e))?;
+    fs::rename(&merged, &dest).map_err(|e| format!("写入备份失败：{}", e))?;
     let _ = fs::remove_dir_all(&tmp);
-    let _ = st.push_log("info", "backup", format!("接收其它节点分发的备份 {}（库 {}，端口 {}，{} 字节）", name, db, port, all.len())).await;
-    Ok(json!({ "ok": true, "done": true, "file": name, "size": all.len() }))
+    let _ = st.push_log("info", "backup", format!("接收其它节点分发的备份 {}（库 {}，端口 {}，{} 字节）", name, db, port, written)).await;
+    Ok(json!({ "ok": true, "done": true, "file": name, "size": written }))
 }
 
 /// 把本机手工备份分片推送到所有在线 agent；返回确认接收的节点集合。
@@ -427,17 +458,29 @@ async fn push_backup_to_peers(st: &Arc<AppState>, host: &Path, port: u16, db: &s
             .collect()
     };
     if peers.is_empty() { return acked; }
-    let bytes = match fs::read(host) { Ok(b) => b, Err(_) => return acked };
     const CHUNK: usize = 1 << 20;
-    let total = (bytes.len() + CHUNK - 1) / CHUNK;
+    let file_len = match fs::metadata(host) { Ok(m) => m.len(), Err(_) => return acked };
+    let total = (((file_len + CHUNK as u64 - 1) / CHUNK as u64).max(1)) as usize;
     let client = match crate::security::https_builder().build() { Ok(c) => c, Err(_) => return acked };
     for (ip, ap) in peers {
         let url = format!("https://{}:{}/rpc", ip, ap);
+        let Ok(mut f) = fs::File::open(host) else { continue; };
         let mut ok = true;
-        for (i, part) in bytes.chunks(CHUNK).enumerate() {
+        for i in 0..total {
+            let mut part = vec![0u8; CHUNK];
+            let mut filled = 0usize;
+            while filled < CHUNK {
+                match f.read(&mut part[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(_) => { ok = false; break; }
+                }
+            }
+            if !ok { break; }
+            part.truncate(filled);
             let body = json!({ "method": "backup.push", "params": {
                 "name": name, "port": port, "db": db, "index": i, "total": total,
-                "chunk": crate::util::b64_encode(part), "sha256": sha, "uploadId": sha
+                "chunk": crate::util::b64_encode(&part), "sha256": sha, "uploadId": sha
             }});
             match client.post(&url).json(&body).send().await {
                 Ok(r) => match r.json::<Value>().await {
@@ -608,6 +651,7 @@ fn plan_internal(st: &AppState, db: &str, port: Option<u16>, target_time: Option
 }
 
 pub async fn chain_plan(st: &Arc<AppState>, db: &str, port: Option<u16>, target_time: Option<&str>) -> Result<Value, String> {
+    if !crate::util::valid_db_name(db) { return Err("数据库名非法".into()); }
     let plan = plan_internal(st, db, port, target_time)?;
     Ok(serde_json::to_value(plan).unwrap_or(json!({})))
 }
@@ -641,6 +685,7 @@ async fn build_moves(st: &Arc<AppState>, port: u16, new_name: &str, full_sql_pat
 
 /// 校验当前恢复链（完整备份 + 选中日志）可读且校验和正确
 pub async fn verify_latest(st: &Arc<AppState>, db: &str, port: Option<u16>) -> Result<String, String> {
+    if !crate::util::valid_db_name(db) { return Err("数据库名非法".into()); }
     let plan = plan_internal(st, db, port, None)?;
     let p = plan.port;
     let files: Vec<String> = std::iter::once(plan.full_file.clone()).chain(plan.logs.iter().map(|l| l.name.clone())).collect();
@@ -682,7 +727,9 @@ fn save_history(st: &AppState, entry: RestoreHistoryItem) {
     list.push(entry);
     let len = list.len();
     if len > 100 { list.drain(0..len - 100); }
-    let _ = fs::write(history_path(st), serde_json::to_string_pretty(&list).unwrap_or_default());
+    if let Err(e) = crate::util::write_atomic(&history_path(st), serde_json::to_string_pretty(&list).unwrap_or_default().as_bytes()) {
+        tracing::error!("保存恢复历史失败：{}", e);
+    }
 }
 pub async fn restore_history(st: &Arc<AppState>) -> Value {
     let mut list = load_history(st);
@@ -693,6 +740,7 @@ pub async fn restore_history(st: &Arc<AppState>) -> Value {
 pub async fn restore_to_new_database(
     st: &Arc<AppState>, db: &str, port: Option<u16>, new_name: &str, target_time: Option<&str>,
 ) -> Result<Value, String> {
+    if !crate::util::valid_db_name(db) { return Err("数据库名非法".into()); }
     let new_name = new_name.trim();
     if new_name.is_empty() { return Err("新数据库名不能为空".into()); }
     if new_name.len() > 60 || !new_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || !new_name.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {

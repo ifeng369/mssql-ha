@@ -31,6 +31,6 @@ fn load_or_create_fp(data_dir: &PathBuf) -> String {
     }
     let fp = format!("{:x}", rand::thread_rng().gen::<u128>());
     let _ = std::fs::create_dir_all(data_dir);
-    let _ = std::fs::write(&p, &fp);
+    if let Err(e) = crate::util::write_atomic(&p, fp.as_bytes()) { tracing::error!("write node_fp failed: {}", e); }
     fp
 }

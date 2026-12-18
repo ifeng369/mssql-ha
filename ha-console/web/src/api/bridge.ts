@@ -109,8 +109,8 @@ export const api = {
   savePlan: (plan: BackupPlan) => call<BackupPlan>('backup.savePlan', plan),
   files: () => call<BackupFile[]>('backup.files'),
   backupCatalog: () => call<{ files: BackupFile[]; sources: any[] }>('backup.catalog'),
-  download: (name: string, db?: string, port?: number) =>
-    call<{ name: string; size: number; sha256: string; base64: string }>('backup.download', { name, ...(db ? { db } : {}), ...(port ? { port } : {}) }, 120000),
+  download: (name: string, db?: string, port?: number, offset?: number, len?: number) =>
+    call<{ name: string; size: number; total: number; sha256: string; base64: string; eof: boolean }>('backup.download', { name, ...(db ? { db } : {}), ...(port ? { port } : {}), ...(offset != null ? { offset } : {}), ...(len != null ? { len } : {}) }, 120000),
   deleteBackup: (name: string, db?: string, port?: number) =>
     call<{ ok: boolean; name: string }>('backup.delete', { name, ...(db ? { db } : {}), ...(port ? { port } : {}) }),
   backupRun: (port: number, db: string, kind = 'FULL') =>
@@ -132,15 +132,15 @@ export const api = {
     call<{ lines: LogLine[]; total: number; page: number; pageSize: number; totalPages: number }>('logs.read', params),
   updateCheck: (proxy = '', proxyType = 'prefix') => call<UpdateCheck>('app.update.check', { proxy, proxyType }, 30000),
   updateStatus: () => call<UpdateStatus>('app.update.status', {}),
-  updateDownload: (url: string, name: string, sha256: string, size: number) =>
-    call<{ file: string; received: number }>('app.update.download', { url, name, sha256, size }, 0),
+  updateDownload: (url: string, name: string, sha256: string, size: number, signature = '') =>
+    call<{ file: string; received: number }>('app.update.download', { url, name, sha256, size, signature }, 0),
   updatePush: (id: string, index: number, total: number, base64: string) =>
     call<{ received: number; total: number }>('app.update.push', { id, index, total, base64 }, 60000),
-  updateApply: (file: string, sha256: string, version: string, updaterFile = '', updaterSha = '') =>
-    call<{ ok: boolean; log: string }>('app.update.apply', { file, sha256, version, updaterFile, updaterSha }, 60000),
-  updateFetch: (url: string, name: string, sha256: string, proxy = '', proxyType = 'prefix') => {
+  updateApply: (file: string, sha256: string, version: string, updaterFile = '', updaterSha = '', signature = '', updaterSignature = '') =>
+    call<{ ok: boolean; log: string }>('app.update.apply', { file, sha256, version, updaterFile, updaterSha, signature, updaterSignature }, 60000),
+  updateFetch: (url: string, name: string, sha256: string, proxy = '', proxyType = 'prefix', signature = '') => {
     if (!isNative) return Promise.resolve({ file: 'mock://update-cache/' + name, name, size: 0, sha256 });
-    return invoke<{ file: string; name: string; size: number; sha256: string }>('update_fetch', { url, name, sha256, proxy, proxyType });
+    return invoke<{ file: string; name: string; size: number; sha256: string }>('update_fetch', { url, name, sha256, proxy, proxyType, signature });
   },
   updateReadLocal: (file: string, offset: number, len: number) => {
     if (!isNative) return Promise.resolve({ base64: '', eof: true, size: 0 });
@@ -148,9 +148,9 @@ export const api = {
   },
   updateRead: (file: string, offset: number, len: number) =>
     call<{ base64: string; eof: boolean; size: number }>('app.update.read', { file, offset, len }, 60000),
-  updateConsole: (url: string, sha256: string, name: string, proxy = '', proxyType = 'prefix') => {
+  updateConsole: (url: string, sha256: string, name: string, proxy = '', proxyType = 'prefix', signature = '') => {
     if (!isNative) return Promise.resolve('mock://console-update.log');
-    return invoke<string>('update_console', { url, sha256, name, proxy, proxyType });
+    return invoke<string>('update_console', { url, sha256, name, proxy, proxyType, signature });
   },
   /** 切换当前管理的 agent 目标（入口选定集群后调用）；浏览器 mock 环境下为空操作 */
   setTarget: (ip: string) => {

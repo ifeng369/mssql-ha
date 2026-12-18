@@ -11,6 +11,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
 
 jobs:
   release:
@@ -97,21 +98,27 @@ jobs:
           $laHash = (Get-FileHash $lagent -Algorithm SHA256).Hash.ToLower()
           $luHash = (Get-FileHash $lupdater -Algorithm SHA256).Hash.ToLower()
           $setupName = [IO.Path]::GetFileName($setup.FullName)
+          $sign = { param($f) $v = node .github/scripts/sign-file.mjs $f; if ($LASTEXITCODE -ne 0) { throw "sign failed: $f" }; ($v | Out-String).Trim() }
+          $aSig = & $sign $agent
+          $uSig = & $sign $updater
+          $cSig = & $sign $setup.FullName
+          $laSig = & $sign $lagent
+          $luSig = & $sign $lupdater
           $base = "https://github.com/ifeng369/mssql-ha/releases/download/${{ github.ref_name }}"
           $latest = [ordered]@{
             version = $ver
             notes = "MssqlHA ${{ github.ref_name }}"
-            agent = [ordered]@{ name = "ha-agent-windows-x64.exe"; file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; size = (Get-Item $agent).Length; sha256 = $aHash }
-            updater = [ordered]@{ name = "ha-updater.exe"; file = "ha-updater.exe"; url = "$base/ha-updater.exe"; size = (Get-Item $updater).Length; sha256 = $uHash }
-            console = [ordered]@{ name = $setupName; file = $setupName; url = "$base/$setupName"; size = $setup.Length; sha256 = $cHash }
+            agent = [ordered]@{ name = "ha-agent-windows-x64.exe"; file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; size = (Get-Item $agent).Length; sha256 = $aHash; signature = $aSig }
+            updater = [ordered]@{ name = "ha-updater.exe"; file = "ha-updater.exe"; url = "$base/ha-updater.exe"; size = (Get-Item $updater).Length; sha256 = $uHash; signature = $uSig }
+            console = [ordered]@{ name = $setupName; file = $setupName; url = "$base/$setupName"; size = $setup.Length; sha256 = $cHash; signature = $cSig }
             agents = [ordered]@{
               windows = [ordered]@{
-                agent = [ordered]@{ name = "ha-agent-windows-x64.exe"; file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; size = (Get-Item $agent).Length; sha256 = $aHash }
-                updater = [ordered]@{ name = "ha-updater.exe"; file = "ha-updater.exe"; url = "$base/ha-updater.exe"; size = (Get-Item $updater).Length; sha256 = $uHash }
+                agent = [ordered]@{ name = "ha-agent-windows-x64.exe"; file = "ha-agent-windows-x64.exe"; url = "$base/ha-agent-windows-x64.exe"; size = (Get-Item $agent).Length; sha256 = $aHash; signature = $aSig }
+                updater = [ordered]@{ name = "ha-updater.exe"; file = "ha-updater.exe"; url = "$base/ha-updater.exe"; size = (Get-Item $updater).Length; sha256 = $uHash; signature = $uSig }
               }
               linux = [ordered]@{
-                agent = [ordered]@{ name = "ha-agent-linux-x64"; file = "ha-agent-linux-x64"; url = "$base/ha-agent-linux-x64"; size = (Get-Item $lagent).Length; sha256 = $laHash }
-                updater = [ordered]@{ name = "ha-updater-linux-x64"; file = "ha-updater-linux-x64"; url = "$base/ha-updater-linux-x64"; size = (Get-Item $lupdater).Length; sha256 = $luHash }
+                agent = [ordered]@{ name = "ha-agent-linux-x64"; file = "ha-agent-linux-x64"; url = "$base/ha-agent-linux-x64"; size = (Get-Item $lagent).Length; sha256 = $laHash; signature = $laSig }
+                updater = [ordered]@{ name = "ha-updater-linux-x64"; file = "ha-updater-linux-x64"; url = "$base/ha-updater-linux-x64"; size = (Get-Item $lupdater).Length; sha256 = $luHash; signature = $luSig }
               }
             }
           }

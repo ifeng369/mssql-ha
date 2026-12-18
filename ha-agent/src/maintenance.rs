@@ -69,7 +69,9 @@ pub fn load_plans(st: &AppState) -> Vec<MaintenancePlan> {
     fs::read_to_string(plans_path(st)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 fn save_plans(st: &AppState, plans: &[MaintenancePlan]) {
-    let _ = fs::write(plans_path(st), serde_json::to_string_pretty(plans).unwrap_or_default());
+    if let Err(e) = crate::util::write_atomic(&plans_path(st), serde_json::to_string_pretty(plans).unwrap_or_default().as_bytes()) {
+        tracing::error!("save maintenance plans failed: {}", e);
+    }
 }
 fn load_history(st: &AppState) -> Vec<MaintHistory> {
     fs::read_to_string(history_path(st)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -79,7 +81,9 @@ fn save_history(st: &AppState, item: MaintHistory) {
     list.push(item);
     let len = list.len();
     if len > 200 { list.drain(0..len - 200); }
-    let _ = fs::write(history_path(st), serde_json::to_string_pretty(&list).unwrap_or_default());
+    if let Err(e) = crate::util::write_atomic(&history_path(st), serde_json::to_string_pretty(&list).unwrap_or_default().as_bytes()) {
+        tracing::error!("save maintenance history failed: {}", e);
+    }
 }
 
 pub fn validate_plan(p: &mut MaintenancePlan) -> Result<(), String> {
@@ -89,6 +93,7 @@ pub fn validate_plan(p: &mut MaintenancePlan) -> Result<(), String> {
     if p.name.is_empty() { p.name = format!("{} {}", kind_label(&p.kind), p.db); }
     if !KINDS.contains(&p.kind.as_str()) { return Err(format!("不支持的维护任务类型：{}", p.kind)); }
     if p.db.is_empty() && p.kind != "cleanup" { return Err("缺少数据库名".into()); }
+    if !p.db.is_empty() && !crate::util::valid_db_name(&p.db) { return Err("invalid db name".into()); }
     if p.interval_min < 1 { return Err("执行周期至少 1 分钟".into()); }
     if p.interval_min > 60 * 24 * 30 { return Err("执行周期不能超过 30 天".into()); }
     if p.id.is_empty() { p.id = format!("maint-{}-{}", now_epoch(), crate::util::random_password(4).to_lowercase()); }
@@ -307,6 +312,7 @@ pub async fn spawn_scheduler(st: Arc<AppState>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_auto = 0i64;
+    let mut last_cleanup = 0i64;
     loop {
         interval.tick().await;
         let c = st.cluster.read().await;
@@ -317,6 +323,13 @@ pub async fn spawn_scheduler(st: Arc<AppState>) {
         if now - last_auto >= 300 {
             last_auto = now;
             auto_full_guard(&st).await;
+        }
+        if now - last_cleanup >= 86400 {
+            last_cleanup = now;
+            match crate::backup::cleanup(&st, 0).await {
+                Ok(_) => {}
+                Err(e) => { tracing::warn!("auto backup cleanup failed: {}", e); }
+            }
         }
         let plans = load_plans(&st);
         for p in plans {
