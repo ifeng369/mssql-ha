@@ -335,6 +335,28 @@ async function updateAgents() {
         <div v-for="(line, i) in relayLog" :key="i">{{ line }}</div>
       </div>
     </div>
+
+    <div class="card">
+      <div class="card-title-row">
+        <div class="card-title">Agent 节点</div>
+        <div class="muted">共 {{ nodes.length }} 个</div>
+      </div>
+      <div v-if="!nodes.length" class="muted" style="margin-top: 8px">暂无 Agent 节点</div>
+      <div v-else class="agent-table">
+        <div class="agent-row agent-head">
+          <span>IP</span>
+          <span>主机</span>
+          <span>版本</span>
+          <span>状态</span>
+        </div>
+        <div v-for="n in nodes" :key="n.ip" class="agent-row">
+          <span>{{ n.ip || '-' }}</span>
+          <span>{{ n.hostname || '-' }}</span>
+          <span>{{ n.agentVersion ? 'v' + n.agentVersion : '-' }}</span>
+          <span :class="n.online ? 'agent-online' : 'agent-offline'">{{ n.online ? '在线' : '离线' }}</span>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -408,5 +430,36 @@ async function updateAgents() {
   font-size: 12px;
   color: #333;
   line-height: 1.7;
+}
+.agent-table {
+  margin-top: 8px;
+}
+.agent-row {
+  display: grid;
+  grid-template-columns: 1.3fr 1.5fr 0.8fr 0.6fr;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 4px;
+  border-top: 1px solid #eef0f5;
+  font-size: 13px;
+}
+.agent-head {
+  border-top: none;
+  color: #4e5969;
+  font-size: 12px;
+  padding-top: 4px;
+}
+.agent-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-online {
+  color: #00a870;
+  font-weight: 500;
+}
+.agent-offline {
+  color: #9b9b9b;
 }
 </style>
