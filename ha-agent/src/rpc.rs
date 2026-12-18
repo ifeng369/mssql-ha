@@ -150,9 +150,12 @@ impl AppState {
                 ..Default::default()
             });
         } else {
-            // ensure self node is first with current ip/hostname
+            // ensure self node is first with current ip/hostname（多实例同 IP 时优先默认实例 1433）
             let self_ip = local_ip();
-            if let Some(idx) = nodes.iter().position(|n| n.ip == self_ip) {
+            let preferred_port = std::env::var("MSSQL_PORT").ok().and_then(|s| s.parse::<u16>().ok()).filter(|p| *p != 0).unwrap_or(1433);
+            let self_idx = nodes.iter().position(|n| n.ip == self_ip && node_port(n) == preferred_port)
+                .or_else(|| nodes.iter().position(|n| n.ip == self_ip));
+            if let Some(idx) = self_idx {
                 let mut n = nodes.remove(idx);
                 n.hostname = hostname.clone();
                 n.ip = self_ip;
@@ -183,6 +186,8 @@ impl AppState {
             for n in nodes.iter_mut() {
                 if n.ip == local_ip() {
                     n.os = std::env::consts::OS.into();
+                    n.agent_version = env!("CARGO_PKG_VERSION").into();
+                    n.online = true;
                 }
             }
         }
@@ -793,8 +798,8 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
         }
 
         // 2) 冲突收敛：对端 term 更高就无条件让位，避免脑裂
-        //    注意各节点本地分配的 id 可能重复（都有 n1），leader 用 IP 对齐
-        let mut adopt: Option<(String, u64)> = None; // (leader_ip, term)
+        //    注意各节点本地分配的 id 可能重复（都有 n1），leader 用 IP + 数据库实例端口对齐
+        let mut adopt: Option<(String, u16, u64)> = None; // (leader_ip, leader_db_port, term)
         {
             let c = st.cluster.read().await;
             for (_ip, v, _) in &results {
@@ -802,21 +807,24 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                 let pterm = val.get("term").and_then(|x| x.as_u64()).unwrap_or(0);
                 let pleader_id = val.get("leaderId").and_then(|x| x.as_str()).unwrap_or("");
                 let peer_nodes = val.get("nodes").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                let leader_ip = peer_nodes.iter()
+                let lnode = peer_nodes.iter()
                     .find(|n| !pleader_id.is_empty() && n.get("id").and_then(|x| x.as_str()) == Some(pleader_id))
-                    .or_else(|| peer_nodes.iter().find(|n| n.get("isLeader").and_then(|x| x.as_bool()) == Some(true)))
-                    .and_then(|n| n.get("ip").and_then(|x| x.as_str()))
-                    .unwrap_or("").to_string();
+                    .or_else(|| peer_nodes.iter().find(|n| n.get("isLeader").and_then(|x| x.as_bool()) == Some(true)));
+                let leader_ip = lnode.and_then(|n| n.get("ip").and_then(|x| x.as_str())).unwrap_or("").to_string();
+                let leader_port = lnode.map(|n| node_json_port(n)).unwrap_or(0);
                 if pterm > c.term && !leader_ip.is_empty() {
-                    adopt = Some((leader_ip, pterm));
+                    adopt = Some((leader_ip, leader_port, pterm));
                 }
             }
         }
-        if let Some((leader_ip, pterm)) = adopt {
+        if let Some((leader_ip, leader_port, pterm)) = adopt {
             let self_leader = leader_ip == local_ip();
             let (vip, vip_ro, mask) = {
                 let mut c = st.cluster.write().await;
-                let lid = c.nodes.iter().find(|n| n.ip == leader_ip).map(|n| n.id.clone());
+                let lid = c.nodes.iter()
+                    .find(|n| n.ip == leader_ip && (leader_port == 0 || node_port(n) == leader_port))
+                    .or_else(|| c.nodes.iter().find(|n| n.ip == leader_ip))
+                    .map(|n| n.id.clone());
                 c.leader_id = lid.clone();
                 c.term = pterm;
                 c.phase = Phase::Operational;
@@ -871,9 +879,12 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
             }
         };
         if promote {
+            let default_port = crate::sync::local_port(&st).await;
             let (vip, vip_ro, mask) = {
                 let mut c = st.cluster.write().await;
-                let self_id = c.nodes.iter().find(|n| n.ip == local_ip()).map(|n| n.id.clone()).unwrap_or_default();
+                let self_id = c.nodes.iter().find(|n| n.ip == local_ip() && node_port(n) == default_port)
+                    .or_else(|| c.nodes.iter().find(|n| n.ip == local_ip()))
+                    .map(|n| n.id.clone()).unwrap_or_default();
                 c.leader_id = Some(self_id.clone());
                 c.term += 1;
                 for n in c.nodes.iter_mut() {
@@ -889,9 +900,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
             let _ = persist_nodes(&st).await;
             let _ = st.push_log("warn", "cluster", format!("主节点失联或数据库异常，本节点接管为新的主节点（term={}）", snap.term)).await;
             let _ = st.push_log("warn", "vip", format!("VIP 漂移：读写 VIP {} 漂移至本机 {}；只读 VIP {} 将分配到可用从节点", vip, local_ip(), vip_ro)).await;
-            // 本机若是从从节点接管：把日志传送的库转成可写
-            let p_failover = crate::sync::local_port(&st).await;
-            crate::sync::promote(&st, p_failover).await;
+            // 数据库升主由 sync::spawn_sync 按 leader_for_port 统一执行，避免与同步任务重复 promote
             let _ = crate::net::bind_vip(&vip, &mask);
             let ro_ip = {
                 let c = st.cluster.read().await;
@@ -1149,6 +1158,13 @@ fn host_only(addr: &str) -> &str {
     addr
 }
 
+fn node_json_port(n: &Value) -> u16 {
+    n.get("mssql").and_then(|x| x.as_array())
+        .and_then(|a| a.iter().find(|x| x.get("ok").and_then(|o| o.as_bool()) == Some(true)).or_else(|| a.first()))
+        .and_then(|x| x.get("port")).and_then(|x| x.as_u64())
+        .unwrap_or(0) as u16
+}
+
 fn node_port(n: &HaNode) -> u16 {
     let ok = n.mssql.iter().find(|c| c.ok);
     (ok.or_else(|| n.mssql.first())).map(|c| c.port).unwrap_or(0)
@@ -1350,14 +1366,13 @@ async fn rpc_node_result(st: &AppState, ip: &str, method: &str, params: Value) -
     rpc_peer_result_port(ip, p, method, params).await
 }
 
-/// 把本机集群运行态同步给其余节点：各节点 leaderId 按 IP 对齐，VIP/phase 全网一致
+/// 把本机集群运行态同步给其余节点：各节点 leaderId 按 IP+实例端口对齐，VIP/phase 全网一致
 async fn push_cluster_state(st: &Arc<AppState>) {
     let c = st.cluster.read().await.clone();
     let meta = load_meta(st);
-    let leader_ip = c.leader_id.as_ref()
-        .and_then(|lid| c.nodes.iter().find(|n| &n.id == lid))
-        .map(|n| n.ip.clone())
-        .unwrap_or_default();
+    let leader_node = c.leader_id.as_ref().and_then(|lid| c.nodes.iter().find(|n| &n.id == lid));
+    let leader_ip = leader_node.map(|n| n.ip.clone()).unwrap_or_default();
+    let leader_db_port = leader_node.map(node_port).unwrap_or(0);
     let params = json!({
         "clusterId": c.cluster_id,
         "clusterName": c.cluster_name,
@@ -1367,6 +1382,7 @@ async fn push_cluster_state(st: &Arc<AppState>) {
         "phase": match c.phase { Phase::Operational => "operational", Phase::Paired => "paired", Phase::Unpaired => "unpaired" },
         "term": c.term,
         "leaderIp": leader_ip,
+        "leaderDbPort": leader_db_port,
         "vipRw": c.vip_rw,
         "vipRo": c.vip_ro,
         "vipMask": c.vip_mask,
@@ -1584,8 +1600,12 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 if let Some(v) = params.get("vipGateway").and_then(|x| x.as_str()) { c.vip_gateway = v.into(); }
                 let leader_ip = params.get("leaderIp").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let leader_id = params.get("leaderId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let leader_db_port = params.get("leaderDbPort").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
                 let lid = if !leader_ip.is_empty() {
-                    c.nodes.iter().find(|n| n.ip == leader_ip).map(|n| n.id.clone())
+                    c.nodes.iter()
+                        .find(|n| n.ip == leader_ip && (leader_db_port == 0 || node_port(n) == leader_db_port))
+                        .or_else(|| c.nodes.iter().find(|n| n.ip == leader_ip))
+                        .map(|n| n.id.clone())
                 } else if !leader_id.is_empty() {
                     Some(leader_id)
                 } else { None };

@@ -354,22 +354,56 @@ fn first_line(s: &str, max: usize) -> String {
 
 /// `ps -a` 解析出 (容器名, 是否运行中, 端口映射原文)
 async fn container_ps_ports(rt: &str) -> Vec<(String, bool, String)> {
-    let mut c = tokio::process::Command::new(runtime_executable(rt));
-    c.args(["ps", "-a", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}"]);
+    let mut tries: Vec<Option<&str>> = vec![None];
     #[cfg(windows)]
-    {
-        c.creation_flags(0x08000000);
+    if rt == "docker" {
+        tries.extend([
+            Some("npipe:////./pipe/dockerDesktopLinuxEngine"),
+            Some("npipe:////./pipe/docker_engine_linux"),
+            Some("npipe:////./pipe/docker_engine"),
+        ]);
     }
-    let out = tokio::time::timeout(Duration::from_secs(20), c.output()).await.ok().and_then(|r| r.ok());
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    text.lines().filter_map(|l| {
-        let mut parts = l.splitn(3, '\t');
-        let name = parts.next()?.trim().to_string();
-        let status = parts.next().unwrap_or("").trim_start();
-        let ports = parts.next().unwrap_or("").trim().to_string();
-        if name.is_empty() { return None; }
-        Some((name, status.starts_with("Up"), ports))
-    }).collect()
+    let mut last_err = String::new();
+    for host in tries {
+        let mut c = tokio::process::Command::new(runtime_executable(rt));
+        if let Some(h) = host {
+            c.args(["-H", h]);
+        }
+        // 只列运行中容器；使用简单分隔符避免不同环境对制表符转义的差异
+        c.args(["ps", "--format", "{{.Names}}|{{.Status}}|{{.Ports}}"]);
+        #[cfg(windows)]
+        {
+            c.creation_flags(0x08000000);
+        }
+        let out = tokio::time::timeout(Duration::from_secs(10), c.output()).await;
+        let out = match out {
+            Ok(Ok(o)) if o.status.success() => o,
+            Ok(Ok(o)) => {
+                last_err = format!("{:?}: {}", host, String::from_utf8_lossy(&o.stderr).trim());
+                continue;
+            }
+            Ok(Err(e)) => { last_err = e.to_string(); continue; }
+            Err(_) => { last_err = format!("{:?}: timeout", host); continue; }
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let list: Vec<(String, bool, String)> = text.lines().filter_map(|l| {
+            let mut parts = l.splitn(3, '|');
+            let name = parts.next()?.trim().to_string();
+            let status = parts.next().unwrap_or("").trim_start();
+            let ports = parts.next().unwrap_or("").trim().to_string();
+            if name.is_empty() { return None; }
+            Some((name, status.starts_with("Up"), ports))
+        }).collect();
+        if !list.is_empty() { return list; }
+        last_err = format!("{:?}: 空容器列表", host);
+    }
+    if !last_err.is_empty() {
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if ONCE.set(()).is_ok() {
+            tracing::warn!("获取 {} 容器列表失败：{}", rt, last_err);
+        }
+    }
+    Vec::new()
 }
 
 fn port_mapped(ports: &str, port: u16) -> bool {
@@ -379,13 +413,15 @@ fn port_mapped(ports: &str, port: u16) -> bool {
 
 /// 本机端口对应的运行中 MSSQL 容器（容器化部署时）；返回 (容器名, 运行时)
 pub async fn container_for_port(port: u16) -> Option<(String, String)> {
-    let candidates: Vec<String> = match runtime_env_override() {
-        Some(rt) => vec![rt],
-        None => ["docker", "podman"].into_iter()
-            .filter(|rt| resolve_runtime_executable(rt).is_some())
-            .map(|rt| rt.to_string())
-            .collect(),
-    };
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(rt) = runtime_env_override() {
+        candidates.push(rt);
+    }
+    for rt in ["docker", "podman"] {
+        if !candidates.iter().any(|c| c == rt) {
+            candidates.push(rt.to_string());
+        }
+    }
     for rt in candidates {
         let list = container_ps_ports(&rt).await;
         if let Some((n, _, _)) = list.into_iter().find(|(_, up, ports)| *up && port_mapped(ports, port)) {

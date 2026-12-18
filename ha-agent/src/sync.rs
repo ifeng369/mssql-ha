@@ -84,14 +84,18 @@ fn valid_file(name: &str) -> bool {
     (ok_full || ok_log) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
 }
 
-/// 本机 SQL 端口：取本机节点登记的实例端口，回落 MSSQL_PORT/1433
+/// 本机默认 SQL 端口：优先 MSSQL_PORT，其次本机登记的默认实例 1433，最后最小端口。
+/// 多实例同 IP 时不能按节点数组首项取端口，否则会误操作非默认实例。
 pub async fn local_port(st: &AppState) -> u16 {
+    if let Some(p) = std::env::var("MSSQL_PORT").ok().and_then(|s| s.parse::<u16>().ok()) {
+        if p != 0 { return p; }
+    }
     let ip = local_ip();
     let c = st.cluster.read().await;
-    let p = c.nodes.iter().find(|n| n.ip == ip)
-        .and_then(|n| n.mssql.iter().find(|x| x.ok).or_else(|| n.mssql.first()).map(|x| x.port))
-        .filter(|p| *p != 0);
-    p.unwrap_or_else(|| std::env::var("MSSQL_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(1433))
+    let mut ports: Vec<u16> = c.nodes.iter().filter(|n| n.ip == ip).map(node_db_port).filter(|p| *p != 0).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if ports.contains(&1433) { 1433 } else { ports.first().copied().unwrap_or(1433) }
 }
 
 fn node_db_port(n: &crate::model::HaNode) -> u16 {
@@ -238,7 +242,15 @@ pub(crate) async fn paths(st: &Arc<AppState>, port: u16, db: &str, name: &str) -
             .map(|s| s.lines().last().unwrap_or("").trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| dir.display().to_string());
-        let sql_path = PathBuf::from(&base).join("hasync").join(format!("p{}", port)).join(db).join(name);
+        let sql_path = if base.starts_with('/') {
+            // Linux 容器内的 Unix 路径不能被 Windows PathBuf 拼成反斜杠
+            PathBuf::from(format!("{}/hasync/p{}/{}/{}", base.trim_end_matches('/'), port, db, name))
+        } else if base == dir.display().to_string() {
+            // SQL 查询失败回落宿主目录时，不再重复追加 hasync/p{port}/{db}
+            dir.join(name)
+        } else {
+            PathBuf::from(&base).join("hasync").join(format!("p{}", port)).join(db).join(name)
+        };
         if let Some(p) = sql_path.parent() {
             std::fs::create_dir_all(p).map_err(|e| format!("创建 SQL 备份目录失败：{}", e))?;
         }
@@ -1143,7 +1155,6 @@ pub async fn spawn_sync(st: Arc<AppState>) {
                     (s.running, s.databases.clone(), s.is_primary)
                 };
                 if !running || running_dbs.is_empty() { return; }
-                if !db_alive(port).await { return; }
                 let self_leader = leader_for_port(&st, port).await;
                 if prev_primary && !self_leader {
                     let _ = st.push_log("warn", "sync", format!("实例端口 {} 从主库降为只读副库，重新跟随新主节点同步", port)).await;
@@ -1153,6 +1164,7 @@ pub async fn spawn_sync(st: Arc<AppState>) {
                     }).await;
                     persist(&st).await;
                 }
+                if !db_alive(port).await { return; }
                 if self_leader && !prev_primary {
                     promote(&st, port).await;
                 }
