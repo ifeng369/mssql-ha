@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
@@ -16,9 +16,11 @@ const rows = computed(() => {
   const seen = new Set<string>();
   const out: Array<BackupFile & { _key: string }> = [];
   for (const f of files.value) {
-    if (seen.has(f.name)) continue;
-    seen.add(f.name);
-    out.push({ ...f, _key: f.name });
+    // 同名备份可能属于不同实例/库/链，必须按完整身份去重
+    const key = [f.port ?? 0, f.db || '', f.name, (f as any).chainId || '', (f as any).source || ''].join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...f, _key: key });
   }
   return out;
 });
@@ -159,10 +161,12 @@ function disableRestoreTime(v: any) {
     if (selDay < loDay) return { hour: Array.from({ length: 24 }, (_, i) => i), minute: Array.from({ length: 60 }, (_, i) => i), second: Array.from({ length: 60 }, (_, i) => i) };
     if (selDay === loDay) {
       const lo = new Date(restoreLo.value);
+      // 仅当所选分钟粒度值确实落在边界分钟时才细分禁用秒；避免误禁用整分钟
+      const sameMinute = d.getHours() === lo.getHours() && d.getMinutes() === lo.getMinutes();
       out.hour = addRange(out.hour, 0, lo.getHours() - 1);
-      if (d.getHours() === lo.getHours()) {
+      if (sameMinute) {
         out.minute = addRange(out.minute, 0, lo.getMinutes() - 1);
-        if (d.getMinutes() === lo.getMinutes()) out.second = addRange(out.second, 0, lo.getSeconds() - 1);
+        out.second = addRange(out.second, 0, lo.getSeconds() - 1);
       }
     }
   }
@@ -171,10 +175,11 @@ function disableRestoreTime(v: any) {
     if (selDay > hiDay) return { hour: Array.from({ length: 24 }, (_, i) => i), minute: Array.from({ length: 60 }, (_, i) => i), second: Array.from({ length: 60 }, (_, i) => i) };
     if (selDay === hiDay) {
       const hi = new Date(restoreHi.value);
+      const sameMinute = d.getHours() === hi.getHours() && d.getMinutes() === hi.getMinutes();
       out.hour = addRange(out.hour, hi.getHours() + 1, 23);
-      if (d.getHours() === hi.getHours()) {
+      if (sameMinute) {
         out.minute = addRange(out.minute, hi.getMinutes() + 1, 59);
-        if (d.getMinutes() === hi.getMinutes()) out.second = addRange(out.second, hi.getSeconds() + 1, 59);
+        out.second = addRange(out.second, hi.getSeconds() + 1, 59);
       }
     }
   }
@@ -256,9 +261,12 @@ async function download(row: BackupFile) {
         if (bytes.length) chunks.push(bytes);
       }
       const len = b64DecodedLen(b64);
+      if (r.eof === false && len === 0) throw new Error('备份下载返回空分片，已停止以避免生成损坏文件');
+      if (typeof r.total === 'number' && r.total > 0 && offset + len > r.total) throw new Error('备份下载分片长度异常');
       offset += len;
       // 旧版 Agent 一次返回整文件且不带 eof；只有新版明确返回 eof=false 才继续分片
-      if (r.eof !== false || len === 0) break;
+      if (r.eof !== false) break;
+      if (typeof r.total === 'number' && r.total > 0 && len === 0 && offset >= r.total) break;
       if (typeof r.total === 'number' && r.total > 0 && offset >= r.total) break;
     }
     if (isNative) {
@@ -283,6 +291,7 @@ async function download(row: BackupFile) {
   } finally { busy.value = ''; }
 }
 onMounted(() => { void refresh(); void loadHistory(); });
+onUnmounted(() => { void api.downloadCancelAll().catch(() => {}); });
 </script>
 
 <template>

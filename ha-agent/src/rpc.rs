@@ -60,6 +60,8 @@ pub struct AppState {
     pub local_key: String,
     /// 认证失败限流：来源 IP -> (次数, 首次失败时间)
     pub auth_fails: std::sync::Mutex<HashMap<String, (u32, Instant)>>,
+    /// TLS 首次信任状态：pending 只在认证成功后提交
+    pub pin_state: Arc<std::sync::Mutex<crate::security::PinState>>,
 }
 
 fn rpc_ver_cmp(a: &str, b: &str) -> i32 {
@@ -297,7 +299,7 @@ impl AppState {
         logs.push(ready);
         let pairing = PairingManager::new(&data_dir);
         Arc::new(Self {
-            data_dir,
+            data_dir: data_dir.clone(),
             port,
             cluster: RwLock::new(cluster),
             plan: RwLock::new(plan),
@@ -311,6 +313,7 @@ impl AppState {
             device_id,
             local_key,
             auth_fails: std::sync::Mutex::new(HashMap::new()),
+            pin_state: Arc::new(std::sync::Mutex::new(crate::security::PinState::load(&data_dir))),
         })
     }
 
@@ -2193,10 +2196,22 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 // forward
                 let (host, port) = parse_host_port(&ip);
                 let url = format!("https://{}:{}/rpc", host, port);
-                let client = crate::security::https_client(&st.data_dir)?;
+                let client = crate::security::https_client_builder_with_state(
+                    &st.data_dir,
+                    st.pin_state.clone(),
+                    true,
+                ).build().map_err(|e| e.to_string())?;
                 let resp = client.post(&url).json(&json!({"method":"cluster.auth","params":{"password":password}})).send().await.map_err(|e| format!("无法连接节点 {}：{}", ip, e))?;
                 let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-                if let Some(err) = v.get("error") { return Err(err.as_str().unwrap_or("auth failed").to_string()); }
+                if let Some(err) = v.get("error") {
+                    crate::security::discard_pending_pins(&st.pin_state);
+                    return Err(err.as_str().unwrap_or("auth failed").to_string());
+                }
+                if v.get("ok") == Some(&serde_json::json!(true)) {
+                    crate::security::commit_pending_pins(&st.pin_state)?;
+                } else {
+                    crate::security::discard_pending_pins(&st.pin_state);
+                }
                 return Ok(v);
             }
             let meta = load_meta(st);
@@ -2469,11 +2484,19 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             }
             // remote
             let url = format!("https://{}:{}/rpc", host, port);
-            let client = crate::security::https_builder().timeout(Duration::from_secs(180)).build().map_err(|e| e.to_string())?;
+            let client = crate::security::https_client_builder_with_state(
+                &st.data_dir,
+                st.pin_state.clone(),
+                true,
+            ).timeout(Duration::from_secs(180)).build().map_err(|e| e.to_string())?;
             let resp = client.post(&url).json(&json!({"method":"cluster.verifySelf","params":{"password":password,"saUser":sa_user,"saPassword":sa_pass,"dbPort":db_port}})).send().await
                 .map_err(|_| format!("无法连接节点 {}，请确认对方 ha-agent 在线", ip))?;
             let v: Value = resp.json().await.map_err(|_| format!("无法连接节点 {}，请确认对方 ha-agent 在线", ip))?;
-            if let Some(err) = v.get("error") { return Err(err.as_str().unwrap_or("verify failed").to_string()); }
+            if let Some(err) = v.get("error") {
+                crate::security::discard_pending_pins(&st.pin_state);
+                return Err(err.as_str().unwrap_or("verify failed").to_string());
+            }
+            crate::security::commit_pending_pins(&st.pin_state)?;
             // write back to local node entry
             if let Some(nv) = v.get("node") {
                 let resp_port = nv.get("mssql").and_then(|m| m.as_array())

@@ -80,12 +80,12 @@ async function refresh(silent = false) {
   } finally { if (!silent) loading.value = false; }
 }
 
-// 后端以分钟存储周期；界面用“数字 + 小时/天下拉”展示，保存时换算回分钟。
+// 后端以分钟存储周期；界面以分钟编辑，避免小时/天换算丢精度。
 function intervalToForm(min: number) {
-  return Math.max(1, Math.round((Number(min) || 1440) / 1440));
+  return Math.max(1, Math.round(Number(min) || 1440));
 }
 function formToInterval() {
-  return Math.max(1, Number(form.period) || 1) * 1440;
+  return Math.max(1, Math.round(Number(form.period) || 1440));
 }
 const dbChoices = computed(() => {
   const set = new Set(dbOptions.value);
@@ -95,8 +95,8 @@ const dbChoices = computed(() => {
 
 const showEdit = ref(false);
 const form = reactive({
-  id: '', name: '', kind: 'backup_full', enabled: true, db: 'test',
-  period: 1, thresholdPct: 70, targetMb: 64, keepDays: 14,
+  id: '', name: '', kind: 'backup_full', enabled: true, db: 'test', port: 0,
+  period: 1440, thresholdPct: 70, targetMb: 64, keepDays: 14,
 });
 function openEdit(p?: any) {
   const o = p?.options ?? {};
@@ -105,6 +105,7 @@ function openEdit(p?: any) {
   form.kind = p?.kind ?? 'backup_full';
   form.enabled = p ? p.enabled !== false : true;
   form.db = p?.db ?? 'test';
+  form.port = Number(p?.port) || 0;
   form.period = intervalToForm(p?.intervalMin ?? 1440);
   form.thresholdPct = o.thresholdPct ?? 70;
   form.targetMb = o.targetMb ?? 64;
@@ -117,7 +118,7 @@ function buildPayload() {
   if (form.kind === 'cleanup') { options.keepDays = form.keepDays; }
   return {
     id: form.id, name: form.name.trim(), kind: form.kind, enabled: form.enabled,
-    port: 0, db: form.db, intervalMin: formToInterval(), options,
+    port: form.port, db: form.db, intervalMin: formToInterval(), options,
     createdAt: '', lastRunAt: '', lastRunEpoch: 0, lastStatus: '', lastResult: '', lastDurationMs: 0,
   };
 }
@@ -155,7 +156,7 @@ async function runNow(p: any) {
 }
 function toggleEnable(p: any) {
   form.id = p.id; form.name = p.name; form.kind = p.kind; form.enabled = !(p.enabled !== false);
-  form.db = p.db; form.period = intervalToForm(p.intervalMin);
+  form.db = p.db; form.port = Number(p.port) || 0; form.period = intervalToForm(p.intervalMin);
   const o = p.options ?? {};
   form.thresholdPct = o.thresholdPct ?? 70; form.targetMb = o.targetMb ?? 64; form.keepDays = o.keepDays ?? 14;
   void saveEnabled();
@@ -258,7 +259,7 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); });
             <t-select v-model="form.db" :options="dbChoices.map((d) => ({ label: d, value: d }))" :disabled="form.kind === 'cleanup'" :placeholder="dbChoices.length ? '选择数据库' : '暂无可用数据库'" style="width:100%;margin-top:4px" />
           </div>
           <div>执行周期
-            <t-input-number v-model="form.period" :min="1" :max="30" suffix="天" style="width:100%;margin-top:4px" />
+            <t-input-number v-model="form.period" :min="1" :max="43200" suffix="分钟" style="width:100%;margin-top:4px" />
           </div>
           <div>启用
             <div style="margin-top:8px"><label><input v-model="form.enabled" type="checkbox" /> 启用该维护计划</label></div>

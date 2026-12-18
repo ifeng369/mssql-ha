@@ -136,11 +136,34 @@ async function doEnter() {
   const addr = targetAddr(t);
   entering.value = addr;
   try {
-    await api.setTarget(addr);
-    await api.auth(password.value, '');
+    await api.quickConnect(addr, password.value);
     saveKnown(addr, t.clusterName || addr, t.vip || '');
     mode.value = 'list';
     await enterCluster(addr, t.clusterName || addr, password.value);
+  } catch (e) {
+    MessagePlugin.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    busy.value = false;
+    entering.value = '';
+  }
+}
+
+/** 扫描列表直接快速连接：填入该集群密码后点击即可 */
+async function quickConnectBrief(b: ClusterBrief) {
+  if (busy.value) return;
+  const addr = targetAddr(b);
+  if (b.hasPassword && !password.value) {
+    pick(b);
+    MessagePlugin.warning('该集群需要密码，请输入后点击“进入集群管理”');
+    return;
+  }
+  busy.value = true;
+  entering.value = addr;
+  try {
+    await api.quickConnect(addr, password.value);
+    saveKnown(addr, b.clusterName || addr, b.vip || '');
+    mode.value = 'list';
+    await enterCluster(addr, b.clusterName || addr, password.value);
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -257,6 +280,7 @@ onMounted(() => { void scanVip(); });
               </div>
               <LockOnIcon v-if="b.hasPassword" class="ci-lock" />
               <span v-else class="ci-free">免密进入</span>
+              <t-button variant="outline" size="small" :loading="busy" @click.stop="quickConnectBrief(b)">快连</t-button>
               <t-button variant="text" size="small" @click.stop="dropKnown(b.ip); found = found.filter((x) => x !== b)">移除</t-button>
             </div>
           </div>

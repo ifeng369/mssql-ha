@@ -34,26 +34,43 @@ fn pins_path() -> std::path::PathBuf {
     base.join("console-tls-pins.json")
 }
 
-fn load_pins() -> HashMap<String, String> {
-    std::fs::read_to_string(pins_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+#[derive(Debug, Default)]
+pub struct ConsolePinState {
+    pub pins: HashMap<String, String>,
+    pub pending: HashMap<String, String>,
+    pub path: std::path::PathBuf,
 }
 
-fn save_pins(pins: &HashMap<String, String>) {
-    if let Ok(s) = serde_json::to_string_pretty(pins) {
-        let p = pins_path();
-        let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, &p).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+impl ConsolePinState {
+    pub fn load() -> Self {
+        let path = pins_path();
+        let pins = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Self { pins, pending: HashMap::new(), path }
+    }
+
+    pub fn commit(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() { return Ok(()); }
+        for (k, v) in self.pending.drain() {
+            self.pins.insert(k, v);
         }
+        let json = serde_json::to_string_pretty(&self.pins).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+    }
+
+    pub fn discard(&mut self) {
+        self.pending.clear();
     }
 }
 
 #[derive(Debug)]
 struct PinVerifier {
-    pins: std::sync::Arc<Mutex<HashMap<String, String>>>,
+    state: std::sync::Arc<Mutex<ConsolePinState>>,
+    allow_pending: bool,
 }
 
 impl rustls::client::danger::ServerCertVerifier for PinVerifier {
@@ -69,23 +86,26 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         let fp = spki_fingerprint(end_entity.as_ref())
             .ok_or_else(|| rustls::Error::General("TLS 证书公钥解析失败".into()))?;
         let key = format!("{:?}", server_name);
-        let mut pins = self.pins.lock().unwrap();
-        match pins.get(&key) {
-            Some(prev) if prev.as_str() == fp.as_str() => {}
-            Some(prev) if prev.as_str() == leaf_fp.as_str() => {
-                pins.insert(key, fp);
-                save_pins(&pins);
+        let mut state = self.state.lock().unwrap();
+        match state.pins.get(&key).cloned() {
+            Some(prev) if prev == fp => {}
+            Some(prev) if prev == leaf_fp => {
+                state.pins.insert(key.clone(), fp);
+                let _ = state.commit();
             }
             Some(_) => {
                 return Err(rustls::Error::General(format!(
                     "节点公钥指纹变化，拒绝连接 {}（如已移除/重装节点，请更新成员信任后删除 {}）",
                     key,
-                    pins_path().display()
+                    state.path.display()
                 )));
             }
+            None if self.allow_pending => {
+                // 首次连接只临时记录，认证成功后由 quick_connect 提交
+                state.pending.insert(key, fp);
+            }
             None => {
-                pins.insert(key, fp);
-                save_pins(&pins);
+                return Err(rustls::Error::General(format!("节点 {} 尚未建立 TLS 信任，拒绝自动连接", key)));
             }
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
@@ -214,19 +234,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// HTTPS 客户端（TOFU pin；首次连接记住指纹，后续不一致则拒绝）。
-pub fn https_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
-    let pins = std::sync::Arc::new(Mutex::new(load_pins()));
+/// HTTPS 客户端（TOFU pin；未知证书默认拒绝，用户认证流程显式允许 pending）。
+pub fn https_client_with_state(
+    timeout: std::time::Duration,
+    state: std::sync::Arc<Mutex<ConsolePinState>>,
+    allow_pending: bool,
+) -> Result<reqwest::Client, String> {
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("HTTPS 客户端 TLS 配置失败：{e}"))?
         .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(PinVerifier { pins }))
+        .with_custom_certificate_verifier(std::sync::Arc::new(PinVerifier { state, allow_pending }))
         .with_no_client_auth();
     reqwest::Client::builder()
         .use_preconfigured_tls(cfg)
         .timeout(timeout)
         .build()
         .map_err(|e| format!("HTTPS 客户端构造失败：{}", e))
+}
+
+/// 后台扫描/探测：不允许首次建立信任，避免伪造节点抢先污染 pin。
+pub fn https_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    https_client_with_state(timeout, std::sync::Arc::new(Mutex::new(ConsolePinState::load())), false)
 }

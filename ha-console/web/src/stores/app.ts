@@ -76,18 +76,27 @@ function applyHashGate() {
 }
 
 export async function initApp() {
+  let sel: { ip?: string; name?: string } | null = null;
   try {
     await api.info().catch(() => null);
     // HMR/刷新后恢复已选集群（ip/名称/密码都在会话存储里），否则会被入口门禁打回选择页
     try {
-      const sel = JSON.parse(sessionStorage.getItem('mssqlha-selected') || 'null');
+      sel = JSON.parse(sessionStorage.getItem('mssqlha-selected') || 'null');
       if (sel?.ip && sessionStorage.getItem(`mssqlha-authed-${sel.ip}`) === '1') {
+        const pass = sessionStorage.getItem(`mssqlha-pass-${sel.ip}`) || '';
+        await api.setTarget(sel.ip);
+        // 刷新/HMR 后重新认证：会话标记只能控制路由，不能代替 Bearer token
+        const auth = await api.auth<{ ok?: boolean }>(pass, '').catch(() => null);
+        if (auth?.ok === false || (!auth && pass)) throw new Error('会话认证已失效，请重新进入集群');
         state.selectedIp = sel.ip;
         state.selectedName = sel.name || sel.ip;
-        state.clusterPass = sessionStorage.getItem(`mssqlha-pass-${sel.ip}`) || '';
-        await api.setTarget(sel.ip).catch(() => null);
+        state.clusterPass = pass;
       }
-    } catch { /* 会话数据损坏时按未选处理 */ }
+    } catch {
+      // 会话损坏或重新认证失败时清除会话标记，防止门禁误放行
+      sessionStorage.removeItem('mssqlha-selected');
+      if (sel?.ip) sessionStorage.removeItem(`mssqlha-authed-${sel.ip}`);
+    }
     // 草稿集群：会话里记着名字，草稿本体在 localStorage
     const draftName = sessionStorage.getItem('mssqlha-draft') || '';
     const draft = draftName ? loadDrafts().find((d) => d.name === draftName) : null;

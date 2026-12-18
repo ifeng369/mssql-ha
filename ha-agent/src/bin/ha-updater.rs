@@ -402,7 +402,12 @@ fn main() {
     let mut child: Option<std::process::Child> = None;
     if service_mode {
         if let Err(e) = start_service(&service_name, &exe, ctx.args.port, &ctx.args.data_dir) {
-            let _ = std::fs::rename(&old, &exe);
+            if let Err(re) = std::fs::rename(&old, &exe) {
+                let m = format!("安装/启动系统服务失败且旧版本恢复失败：{}；{}", re, e);
+                ctx.step(&m);
+                ctx.finish(false, &m);
+                return;
+            }
             let _ = spawn_agent(&exe, &ctx.args);
             let m = format!("安装/启动系统服务失败，已恢复旧版本并前台拉起：{}", e);
             ctx.step(&m);
@@ -414,7 +419,12 @@ fn main() {
         match spawn_agent(&exe, &ctx.args) {
             Ok(c) => { child = Some(c); ctx.step("新版本已拉起，等待健康检查"); }
             Err(e) => {
-                let _ = std::fs::rename(&old, &exe);
+                if let Err(re) = std::fs::rename(&old, &exe) {
+                    let m = format!("拉起新版本失败且旧版本恢复失败：{}；{}", re, e);
+                    ctx.step(&m);
+                    ctx.finish(false, &m);
+                    return;
+                }
                 let m = format!("拉起新版本失败，已恢复旧版本：{}", e);
                 ctx.step(&m);
                 ctx.finish(false, &m);
@@ -441,7 +451,12 @@ fn main() {
     } else {
         if let Some(ref mut c) = child { let _ = c.kill(); }
         if service_mode { stop_service(&service_name); }
-        let _ = std::fs::rename(&old, &exe);
+        if let Err(re) = std::fs::rename(&old, &exe) {
+            let m = format!("新版本 60s 未通过健康检查，且旧版本恢复失败：{}", re);
+            ctx.step(&m);
+            ctx.finish(false, &m);
+            return;
+        }
         if service_mode {
             if let Err(e) = start_service(&service_name, &exe, ctx.args.port, &ctx.args.data_dir) {
                 ctx.step(&format!("回滚后启动系统服务失败：{}", e));

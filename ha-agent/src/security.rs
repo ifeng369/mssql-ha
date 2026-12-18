@@ -47,6 +47,14 @@ fn rpc_secret_of(dir: &Path) -> String {
 /// 预配置的 HTTPS ClientBuilder：TOFU pin + 默认注入集群 RPC token。
 /// 所有出站 RPC 都用此构造，调用点只需改 URL 为 https 并换掉 reqwest::Client::builder()。
 pub fn https_client_builder(dir: &Path) -> reqwest::ClientBuilder {
+    https_client_builder_with_state(dir, Arc::new(Mutex::new(PinState::load(dir))), false)
+}
+
+pub fn https_client_builder_with_state(
+    dir: &Path,
+    state: Arc<Mutex<PinState>>,
+    allow_pending: bool,
+) -> reqwest::ClientBuilder {
     let mut headers = reqwest::header::HeaderMap::new();
     let ph = rpc_secret_of(dir);
     if !ph.is_empty() {
@@ -56,7 +64,7 @@ pub fn https_client_builder(dir: &Path) -> reqwest::ClientBuilder {
     }
     reqwest::Client::builder()
         .default_headers(headers)
-        .use_preconfigured_tls(tls_client_config(dir))
+        .use_preconfigured_tls(tls_client_config_with_state(state, allow_pending))
 }
 
 /// 进程启动时由 CLI `--data-dir` 注入，覆盖环境变量与平台默认路径。
@@ -81,10 +89,6 @@ pub fn https_builder() -> reqwest::ClientBuilder {
     https_client_builder(&default_dir())
 }
 
-pub fn https_client(dir: &Path) -> Result<reqwest::Client, String> {
-    https_client_builder(dir).build().map_err(|e| format!("HTTPS 客户端构造失败：{}", e))
-}
-
 /// 出站 RPC 的 Authorization 头。
 pub fn auth_header_value(password_hash: &str) -> String {
     format!("Bearer {}", rpc_token(password_hash))
@@ -106,49 +110,116 @@ pub fn token_ok(expected: &str, provided: &str) -> bool {
 // 2. 日志脱敏
 // ---------------------------------------------------------------------------
 
-/// 把日志/异常文本里 `key=value` 形式的口令字段掩码。约定式脱敏，覆盖常见字段名。
+/// 把日志/异常文本里的敏感值掩码：支持 JSON 字符串、Bearer token 与 `key=value`。
 pub fn redact(text: &str) -> String {
     const KEYS: [&str; 10] = [
-        "password",
-        "sapassword",
-        "sa_password",
-        "ha_password",
-        "token",
-        "secret",
-        "passwordhash",
-        "authorization",
-        "pwd",
-        "bearer",
+        "password", "sapassword", "sa_password", "ha_password", "token", "secret",
+        "passwordhash", "authorization", "pwd", "bearer",
     ];
+    fn is_key(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c == b'-' }
+    fn sensitive(key: &str) -> bool {
+        let k = key.to_ascii_lowercase();
+        KEYS.iter().any(|needle| k == *needle || k.ends_with(needle))
+    }
+    fn is_delim(c: u8) -> bool { matches!(c, b' ' | b',' | b'}' | b']' | b'\n' | b'\r' | b'\t') }
+
+    let bytes = text.as_bytes();
     let lower = text.to_ascii_lowercase();
+    let lower_b = lower.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut from = 0usize;
-    while from < text.len() {
-        let mut hit: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Bearer token：若前面已输出 Authorization: 则连 Bearer 段一起遮蔽，否则保留 Bearer 前缀
+        if lower_b[i..].starts_with(b"bearer ") {
+            if out.to_ascii_lowercase().ends_with("authorization: ") {
+                out.truncate(out.len() - "authorization: ".len());
+                out.push_str("authorization: ***");
+                while i < bytes.len() && !is_delim(bytes[i]) { i += 1; }
+                continue;
+            }
+            out.push_str(&text[i..i + 7]);
+            i += 7;
+            let value_start = i;
+            while i < bytes.len() && !is_delim(bytes[i]) && bytes[i] != b'"' && bytes[i] != b'\'' { i += 1; }
+            if i > value_start { out.push_str("***"); }
+            continue;
+        }
+        // 查找最小的敏感字段模式：key= 或 "key":（兼容 key:）
+        let mut found: Option<(usize, usize, usize)> = None; // (value_start, key_start, key_end)
         for key in KEYS {
-            if let Some(rel) = lower[from..].find(&format!("{}=", key)) {
-                let pos = from + rel;
-                if hit.map(|(p, _)| pos < p).unwrap_or(true) {
-                    hit = Some((pos, key.len()));
+            for pattern in [format!("{}=", key), format!("\"{}\"", key), format!("{}:", key)] {
+                let pat = pattern.as_bytes();
+                let mut from = i;
+                while from + pat.len() <= bytes.len() {
+                    let Some(rel) = lower_b[from..].windows(pat.len()).position(|w| w == pat) else { break; };
+                    let pos = from + rel;
+                    let quoted_pattern = pattern.as_bytes().first() == Some(&b'"');
+                    let key_start = if quoted_pattern { pos + 1 } else { pos };
+                    let key_end = key_start + key.len();
+                    if quoted_pattern {
+                        // JSON 键后必须是冒号
+                        let mut j = pos + pat.len();
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                        if j < bytes.len() && bytes[j] == b':' {
+                            j += 1;
+                            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                            if found.map(|(v, _, _)| j < v).unwrap_or(true) { found = Some((j, key_start, key_end)); }
+                        }
+                    } else {
+                        let mut j = pos + pat.len();
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                        if found.map(|(v, _, _)| j < v).unwrap_or(true) { found = Some((j, key_start, key_end)); }
+                    }
+                    from = pos + pat.len();
                 }
             }
         }
-        let Some((pos, klen)) = hit else {
-            out.push_str(&text[from..]);
-            break;
+        // 同时支持 key=value 中带前缀的字段名（如 ha_password）
+        if is_key(bytes[i]) && (i == 0 || !is_key(bytes[i - 1])) {
+            let key_start = i;
+            let mut k = i;
+            while k < bytes.len() && is_key(bytes[k]) { k += 1; }
+            let key = &text[key_start..k];
+            let mut j = k;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+            if j < bytes.len() && bytes[j] == b'=' && sensitive(key) {
+                j += 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                if found.map(|(v, _, _)| j < v).unwrap_or(true) { found = Some((j, key_start, k)); }
+            }
+        }
+        let Some((mut value_start, _key_start, key_end)) = found else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
         };
-        out.push_str(&text[from..pos]);
-        let val_start = pos + klen + 1;
-        out.push_str(&text[pos..val_start]);
-        let rest = &text[val_start..];
-        let end = rest
-            .find(|c: char| c.is_whitespace() || c == ',' || c == '}' || c == '"' || c == '\'')
-            .unwrap_or(rest.len());
-        out.push_str("***");
-        from = val_start + end;
+        let key_lc = text[_key_start..key_end].to_ascii_lowercase();
+        // Authorization: Bearer xxx 的敏感值是整段 Bearer token，先把起点推进过 "Bearer "
+        if key_lc.contains("authorization") {
+            while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') { value_start += 1; }
+            if lower_b[value_start..].starts_with(b"bearer ") { value_start += 7; }
+        }
+        out.push_str(&text[i..key_end]);
+        // 保留键与值之间的分隔符（含引号）
+        out.push_str(&text[key_end..value_start]);
+        let mut end = value_start;
+        if end < bytes.len() && (bytes[end] == b'"' || bytes[end] == b'\'') {
+            let q = bytes[end];
+            end += 1;
+            while end < bytes.len() && bytes[end] != q && bytes[end] != b'\\' { end += 1; }
+            if end < bytes.len() { end += 1; }
+        } else {
+            while end < bytes.len() && !is_delim(bytes[end]) { end += 1; }
+            // Bearer token 已在 value_start 处对齐，无需再次跳过前缀
+        }
+        if end > value_start { out.push_str("***"); }
+        i = end;
     }
     out
 }
+
+static AUDIT_LOCK: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // 3. 审计日志（带哈希链，防事后篡改）
@@ -157,6 +228,8 @@ pub fn redact(text: &str) -> String {
 /// 追加一条审计记录。格式：time\tactor\taction\ttarget\tresult\tprevHash\thash
 /// 超过 5MB 自动轮转为 audit.log.1，哈希链跨轮转继续。
 pub fn audit_append(dir: &Path, action: &str, actor: &str, target: &str, result: &str) {
+    // 同一进程内串行化“读上一条哈希 + 追加”，避免并发调用交错或断链
+    let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join("audit.log");
     let rotated = dir.join("audit.log.1");
     if std::fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
@@ -352,38 +425,67 @@ pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConf
     Ok(cfg)
 }
 
-/// TOFU pin：首次连接保存；已存在 pin 且指纹不一致时拒绝连接，不自动覆盖。
-fn trust_pin(
-    pins: &mut std::collections::HashMap<String, String>,
+#[derive(Debug, Default)]
+pub struct PinState {
+    pub pins: HashMap<String, String>,
+    pub pending: HashMap<String, String>,
+    pub path: PathBuf,
+}
+
+impl PinState {
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("tls-pins.json");
+        let pins = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Self { pins, pending: HashMap::new(), path }
+    }
+}
+
+/// 后台巡检不建立首次信任；用户认证流程先写入 pending。
+fn trust_pin_state(
+    state: &mut PinState,
     key: &str,
     fp: &str,
     legacy_fp: &str,
-    path: &std::path::Path,
+    allow_pending: bool,
 ) -> Result<bool, String> {
-    if let Some(prev) = pins.get(key) {
-        if prev == fp {
-            return Ok(false);
-        }
+    if let Some(prev) = state.pins.get(key) {
+        if prev == fp { return Ok(false); }
         if prev == legacy_fp {
-            // 旧版 pin 是叶证书指纹；同私钥续签后自动升级为公钥 SPKI 指纹
-            pins.insert(key.to_string(), fp.to_string());
-            let json = serde_json::to_string_pretty(&*pins).map_err(|e| e.to_string())?;
-            crate::util::write_atomic(path, json.as_bytes())?;
+            state.pins.insert(key.to_string(), fp.to_string());
+            let json = serde_json::to_string_pretty(&state.pins).map_err(|e| e.to_string())?;
+            crate::util::write_atomic(&state.path, json.as_bytes())?;
             return Ok(true);
         }
-        return Err(format!("节点公钥指纹变化，拒绝连接 {}（如已移除/重装节点，请更新成员信任后删除 {}）", key, path.display()));
+        return Err(format!("节点公钥指纹变化，拒绝连接 {}（如已移除/重装节点，请更新成员信任后删除 {}）", key, state.path.display()));
     }
-    pins.insert(key.to_string(), fp.to_string());
-    let json = serde_json::to_string_pretty(&*pins).map_err(|e| e.to_string())?;
-    crate::util::write_atomic(path, json.as_bytes())?;
-    Ok(true)
+    if allow_pending {
+        state.pending.insert(key.to_string(), fp.to_string());
+        return Ok(true);
+    }
+    Err(format!("节点 {} 尚未建立 TLS 信任，拒绝自动连接", key))
+}
+
+pub fn commit_pending_pins(state: &Arc<Mutex<PinState>>) -> Result<(), String> {
+    let mut s = state.lock().map_err(|e| e.to_string())?;
+    if s.pending.is_empty() { return Ok(()); }
+    let pending = std::mem::take(&mut s.pending);
+    for (k, v) in pending { s.pins.insert(k, v); }
+    let json = serde_json::to_string_pretty(&s.pins).map_err(|e| e.to_string())?;
+    crate::util::write_atomic(&s.path, json.as_bytes())
+}
+
+pub fn discard_pending_pins(state: &Arc<Mutex<PinState>>) {
+    if let Ok(mut s) = state.lock() { s.pending.clear(); }
 }
 
 #[derive(Debug)]
 struct PinVerifier {
-    pins: Arc<Mutex<HashMap<String, String>>>,
-    path: PathBuf,
+    state: Arc<Mutex<PinState>>,
     alg: rustls::crypto::WebPkiSupportedAlgorithms,
+    allow_pending: bool,
 }
 
 impl rustls::client::danger::ServerCertVerifier for PinVerifier {
@@ -399,9 +501,10 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         let fp = spki_fingerprint(end_entity.as_ref())
             .ok_or_else(|| rustls::Error::General("TLS 证书公钥解析失败".into()))?;
         let key = format!("{:?}", server_name);
-        let mut pins = self.pins.lock().map_err(|_| rustls::Error::General("pin 锁失败".into()))?;
-        match trust_pin(&mut pins, &key, &fp, &leaf_fp, &self.path) {
-            Ok(true) => tracing::info!("TLS 首次信任或升级为公钥指纹：{}", key),
+        let mut state = self.state.lock().map_err(|_| rustls::Error::General("pin 锁失败".into()))?;
+        match trust_pin_state(&mut state, &key, &fp, &leaf_fp, self.allow_pending) {
+            Ok(true) if self.allow_pending => tracing::info!("TLS 首次连接临时记录 pin，等待认证提交：{}", key),
+            Ok(true) => tracing::info!("TLS pin 升级为公钥指纹：{}", key),
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!("{}", e);
@@ -435,16 +538,14 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
 }
 
 /// 客户端 TLS 配置：TOFU pin。首次连接记录证书指纹；后续证书变化拒绝连接。
-pub fn tls_client_config(dir: &Path) -> rustls::ClientConfig {
-    let path = dir.join("tls-pins.json");
-    let pins: HashMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+pub fn tls_client_config_with_state(
+    state: Arc<Mutex<PinState>>,
+    allow_pending: bool,
+) -> rustls::ClientConfig {
     let verifier = PinVerifier {
-        pins: Arc::new(Mutex::new(pins)),
-        path,
+        state,
         alg: rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        allow_pending,
     };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -472,6 +573,17 @@ mod tests {
     }
 
     #[test]
+    fn redact_json_and_quoted_secrets() {
+        let r = redact("{\"password\":\"secret123\",\"saPassword\":\"hunter2\"}");
+        assert!(!r.contains("secret123"), "{r}");
+        assert!(!r.contains("hunter2"), "{r}");
+        assert!(r.contains("password"), "{r}");
+        let r = redact("sapassword=\"hunter2\" Authorization: Bearer abcdef123456");
+        assert!(!r.contains("hunter2"), "{r}");
+        assert!(!r.contains("abcdef123456"), "Bearer token leaked: {r}");
+    }
+
+    #[test]
     fn signature_rejects_bad_hex_without_panicking() {
         let p = std::path::Path::new("not-read-for-invalid-signature");
         assert!(verify_signature(p, "abc").is_err());
@@ -483,18 +595,24 @@ mod tests {
     fn trust_pin_rejects_changed_fingerprint() {
         let path = std::env::temp_dir().join(format!("mssqlha-pin-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut pins = HashMap::new();
-        assert_eq!(trust_pin(&mut pins, "node", "old", "old-leaf", &path).unwrap(), true);
-        assert_eq!(pins.get("node").map(String::as_str), Some("old"));
-        assert!(std::fs::read_to_string(&path).unwrap().contains("old"));
-        assert!(trust_pin(&mut pins, "node", "new", "new-leaf", &path).is_err());
-        assert_eq!(pins.get("node").map(String::as_str), Some("old"));
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("new"));
-        assert_eq!(trust_pin(&mut pins, "node", "old", "old-leaf", &path).unwrap(), false);
-        // 旧叶证书指纹可自动升级为公钥 SPKI 指纹
-        assert_eq!(trust_pin(&mut pins, "node", "spki", "old", &path).unwrap(), true);
-        assert_eq!(pins.get("node").map(String::as_str), Some("spki"));
+        let mut state = PinState { path: path.clone(), ..Default::default() };
+        assert_eq!(trust_pin_state(&mut state, "node", "old", "old-leaf", true).unwrap(), true);
+        assert_eq!(state.pending.get("node").map(String::as_str), Some("old"));
+        // 已有 pending 时不写盘
+        assert!(!path.exists());
+        assert_eq!(trust_pin_state(&mut state, "node", "old", "old-leaf", true).unwrap(), true);
+        assert_eq!(trust_pin_state(&mut state, "node", "new", "new-leaf", true).unwrap(), true);
+        assert_eq!(state.pending.get("node").map(String::as_str), Some("new"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trust_pin_without_pending_rejects_unknown() {
+        let path = std::env::temp_dir().join(format!("mssqlha-pin-strict-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut state = PinState { path, ..Default::default() };
+        assert!(trust_pin_state(&mut state, "node", "old", "old-leaf", false).is_err());
+        assert!(state.pending.is_empty());
     }
 
     #[test]

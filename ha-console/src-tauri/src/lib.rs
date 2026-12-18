@@ -23,6 +23,13 @@ mod rpc_tests {
         assert_eq!(rpc_error_message(&serde_json::json!({"current":"0.1.10","error":"upload failed"})), None);
     }
     #[test]
+    fn parse_target_rejects_port_zero_and_trailing_dot() {
+        assert!(parse_target("host:0").is_err());
+        assert!(parse_target("host.:18630").is_ok());
+        assert!(parse_target("host:18630").is_ok());
+    }
+
+    #[test]
     fn proxy_modes_support_http_proxy_and_https_prefix() {
         assert!(update_http_client(Some("http://127.0.0.1:7897"), Some("http"), 5).is_ok());
         assert!(update_http_client(Some("https://127.0.0.1:7897"), Some("http"), 5).is_ok());
@@ -37,6 +44,8 @@ mod rpc_tests {
 struct AgentTarget(Mutex<String>);
 // 当前集群 RPC token（cluster.auth 成功后写入，随所有 RPC 以 Bearer 发送）
 struct AgentToken(Mutex<String>);
+// 控制端 TLS pin 状态：pending 只在用户认证成功后提交
+struct ConsolePins(std::sync::Arc<Mutex<security::ConsolePinState>>);
 
 fn target_of(app: &tauri::AppHandle) -> Option<String> {
     app.state::<AgentTarget>().0.lock().ok().map(|t| t.clone()).filter(|t| !t.is_empty())
@@ -44,8 +53,8 @@ fn target_of(app: &tauri::AppHandle) -> Option<String> {
 
 /// 解析用户输入的 host[:port]，缺省 18630；与 agent 端 parse_host_port 口径一致
 fn parse_target(raw: &str) -> Result<(String, u16), String> {
-    let t = raw.trim().to_string();
-    if t.is_empty() || t.len() > 64 {
+    let t = raw.trim().trim_end_matches('.').to_string();
+    if t.is_empty() || t.len() > 253 {
         return Err("目标地址为空或过长".into());
     }
     if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':' || c == '-' || c == '_') {
@@ -54,11 +63,12 @@ fn parse_target(raw: &str) -> Result<(String, u16), String> {
     let (host, port) = match t.rsplit_once(':') {
         Some((h, p)) if !h.is_empty() && !p.is_empty() => {
             let port: u16 = p.parse().map_err(|_| "端口非法".to_string())?;
+            if port == 0 { return Err("端口非法".into()); }
             (h.to_string(), port)
         }
         _ => (t.clone(), 18630),
     };
-    if host.is_empty() {
+    if host.is_empty() || !host.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false) {
         return Err("目标地址非法".into());
     }
     Ok((host, port))
@@ -69,7 +79,13 @@ async fn set_agent_target(app: tauri::AppHandle, ip: String) -> Result<String, S
     // 仅允许 host[:port] 字符，防 SSRF 到 unix socket 之类；端口缺省 18630
     let (host, port) = parse_target(&ip)?;
     let url = format!("https://{}:{}/rpc", host, port);
-    *app.state::<AgentTarget>().0.lock().map_err(|_| "state locked".to_string())? = url.clone();
+    let target_state = app.state::<AgentTarget>();
+    let mut target = target_state.0.lock().map_err(|_| "state locked".to_string())?;
+    // 切换目标后旧集群 token 立即失效，必须由新目标的 cluster.auth 重新写入
+    if *target != url {
+        if let Ok(mut token) = app.state::<AgentToken>().0.lock() { token.clear(); }
+    }
+    *target = url.clone();
     Ok(url)
 }
 
@@ -93,7 +109,12 @@ async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Optio
         }
     };
     let token = app.state::<AgentToken>().0.lock().ok().map(|t| t.clone()).unwrap_or_default();
-    let client = security::https_client(std::time::Duration::from_secs(30)).map_err(|e| e)?;
+    let client = if method == "cluster.auth" {
+        let s = app.state::<ConsolePins>().0.clone();
+        security::https_client_with_state(std::time::Duration::from_secs(30), s, true)?
+    } else {
+        security::https_client(std::time::Duration::from_secs(30))?
+    };
     let mut req = client
         .post(url)
         .json(&serde_json::json!({ "method": method, "params": params }));
@@ -107,12 +128,60 @@ async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Optio
         return Err(err);
     }
     // cluster.auth 成功后保存 token，供后续所有 RPC 使用
+    if method == "cluster.auth" {
+        let pin_state = app.state::<ConsolePins>().0.clone();
+        if v.get("ok") == Some(&serde_json::json!(true)) {
+            if let Ok(mut s) = pin_state.lock() { let _ = s.commit(); }
+        } else if let Ok(mut s) = pin_state.lock() { s.discard(); }
+    }
     if method == "cluster.auth" && v.get("ok") == Some(&serde_json::json!(true)) {
         if let Some(t) = v.get("token").and_then(|t| t.as_str()) {
             if let Ok(mut slot) = app.state::<AgentToken>().0.lock() {
                 *slot = t.to_string();
             }
         }
+    }
+    Ok(v)
+}
+
+/// 快速连接：原子完成“切换目标 + 认证 + 保存 token”，避免前端多次 invoke 时 token 串号。
+#[tauri::command]
+async fn quick_connect(app: tauri::AppHandle, target: String, password: String) -> Result<Value, String> {
+    let (host, port) = parse_target(&target)?;
+    let url = format!("https://{}:{}/rpc", host, port);
+
+    // 先切换目标并清掉旧 token；认证成功后再写入新 token。
+    let target_state = app.state::<AgentTarget>();
+    {
+        let mut t = target_state.0.lock().map_err(|_| "state locked".to_string())?;
+        if *t != url {
+            if let Ok(mut token) = app.state::<AgentToken>().0.lock() { token.clear(); }
+        }
+        *t = url.clone();
+    }
+
+    let pin_state = app.state::<ConsolePins>().0.clone();
+    let client = security::https_client_with_state(std::time::Duration::from_secs(10), pin_state.clone(), true)?;
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({ "method": "cluster.auth", "params": { "password": password } }))
+        .send()
+        .await
+        .map_err(|e| format!("连接 agent 失败：{}", e))?;
+    let v: Value = resp.json().await.map_err(|e| format!("读取认证结果失败：{}", e))?;
+    if let Some(err) = rpc_error_message(&v) {
+        if let Ok(mut s) = pin_state.lock() { s.discard(); }
+        return Err(err);
+    }
+    if v.get("ok") != Some(&serde_json::json!(true)) {
+        if let Ok(mut s) = pin_state.lock() { s.discard(); }
+        return Err("agent 认证失败".into());
+    }
+    { let mut s = pin_state.lock().map_err(|_| "state locked".to_string())?; s.commit()?; }
+    if let Some(token) = v.get("token").and_then(|x| x.as_str()) {
+        let token_state = app.state::<AgentToken>();
+        let mut slot = token_state.0.lock().map_err(|_| "state locked".to_string())?;
+        *slot = token.to_string();
     }
     Ok(v)
 }
@@ -406,7 +475,8 @@ fn update_read_local(file: String, offset: u64, len: u64) -> Result<Value, Strin
     let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let total = f.metadata().map(|m| m.len()).unwrap_or(0);
     f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; len.min(2 * 1024 * 1024) as usize];
+    if len == 0 || len > 2 * 1024 * 1024 { return Err("分片长度非法".into()); }
+    let mut buf = vec![0u8; len as usize];
     let n = f.read(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(n);
     Ok(serde_json::json!({ "base64": b64_encode_bytes(&buf), "eof": offset + n as u64 >= total, "size": total }))
@@ -970,7 +1040,12 @@ async fn scan_joinable(cluster_id: String) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-struct BackupDownloads(Mutex<std::collections::HashMap<u64, (std::fs::File, std::path::PathBuf)>>);
+struct BackupDownload {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    created: std::time::Instant,
+}
+struct BackupDownloads(Mutex<std::collections::HashMap<u64, BackupDownload>>);
 static NEXT_DOWNLOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn sanitize_download_name(name: &str) -> String {
@@ -1009,7 +1084,7 @@ fn backup_save_start(app: tauri::AppHandle, state: tauri::State<BackupDownloads>
     let path = unique_download_path(&dir, &sanitize_download_name(&name));
     let file = std::fs::File::create(&path).map_err(|e| format!("创建下载文件失败：{e}"))?;
     let id = NEXT_DOWNLOAD_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    state.0.lock().map_err(|_| "state locked".to_string())?.insert(id, (file, path.clone()));
+    state.0.lock().map_err(|_| "state locked".to_string())?.insert(id, BackupDownload { file, path: path.clone(), created: std::time::Instant::now() });
     Ok(serde_json::json!({ "id": id, "path": path.to_string_lossy() }))
 }
 
@@ -1019,21 +1094,38 @@ fn backup_save_chunk(state: tauri::State<BackupDownloads>, id: u64, base64: Stri
     use std::io::Write;
     let bytes = base64::engine::general_purpose::STANDARD.decode(&base64).map_err(|e| format!("分片解码失败：{e}"))?;
     let mut map = state.0.lock().map_err(|_| "state locked".to_string())?;
-    let (file, _) = map.get_mut(&id).ok_or_else(|| "下载任务不存在".to_string())?;
-    file.write_all(&bytes).map_err(|e| format!("写入下载文件失败：{e}"))
+    let entry = map.get_mut(&id).ok_or_else(|| "下载任务不存在".to_string())?;
+    if entry.created.elapsed() > std::time::Duration::from_secs(3600) {
+        let path = entry.path.clone();
+        map.remove(&id);
+        let _ = std::fs::remove_file(&path);
+        return Err("下载任务已超时".into());
+    }
+    entry.file.write_all(&bytes).map_err(|e| format!("写入下载文件失败：{e}"))
 }
 
 #[tauri::command]
 fn backup_save_finish(state: tauri::State<BackupDownloads>, id: u64, ok: bool) -> Result<String, String> {
-    let Some((file, path)) = state.0.lock().map_err(|_| "state locked".to_string())?.remove(&id) else {
+    let Some(entry) = state.0.lock().map_err(|_| "state locked".to_string())?.remove(&id) else {
         return Err("下载任务不存在".into());
     };
-    drop(file);
+    drop(entry.file);
     if !ok {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&entry.path);
         return Err("下载已取消".into());
     }
-    Ok(path.to_string_lossy().to_string())
+    Ok(entry.path.to_string_lossy().to_string())
+}
+
+/// 页面异常/卸载时兜底清理所有未结束的下载任务，避免文件句柄与临时文件泄漏。
+#[tauri::command]
+fn backup_save_cancel_all(state: tauri::State<BackupDownloads>) -> Result<(), String> {
+    let entries: Vec<_> = state.0.lock().map_err(|_| "state locked".to_string())?.drain().map(|(_, e)| e).collect();
+    for e in entries {
+        drop(e.file);
+        let _ = std::fs::remove_file(&e.path);
+    }
+    Ok(())
 }
 
 pub fn run() {
@@ -1047,8 +1139,9 @@ pub fn run() {
         }))
         .manage(AgentTarget(Mutex::new(String::new())))
         .manage(AgentToken(Mutex::new(String::new())))
+        .manage(ConsolePins(std::sync::Arc::new(Mutex::new(security::ConsolePinState::load()))))
         .manage(BackupDownloads(Mutex::new(std::collections::HashMap::new())))
-        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, scan_online, scan_clusters, scan_joinable, update_check, update_console, update_fetch, update_read_local, backup_save_start, backup_save_chunk, backup_save_finish, window_minimize, window_close])
+        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, quick_connect, scan_online, scan_clusters, scan_joinable, update_check, update_console, update_fetch, update_read_local, backup_save_start, backup_save_chunk, backup_save_finish, backup_save_cancel_all, window_minimize, window_close])
         .run(tauri::generate_context!())
         .expect("tauri run failed");
 }

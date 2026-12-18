@@ -21,7 +21,9 @@ function tauriCall<T>(method: string, params: any, timeoutMs = 30000, target = a
   if (timeoutMs <= 0) return req;
   return new Promise<T>((resolve, reject) => {
     let done = false;
-    const t = window.setTimeout(() => { if (!done) { done = true; reject(new Error('请求超时')); } }, timeoutMs);
+    const t = window.setTimeout(() => {
+      if (!done) { done = true; reject(new Error('请求超时（后端操作可能仍在执行，请稍后刷新状态再重试）')); }
+    }, timeoutMs);
     req.then((v) => { if (!done) { done = true; window.clearTimeout(t); resolve(v); } },
       (e) => { if (!done) { done = true; window.clearTimeout(t); reject(e instanceof Error ? e : new Error(String(e))); } });
   });
@@ -37,9 +39,9 @@ export function callAt<T = any>(target: string, method: string, params: any = {}
   return tauriCall<T>(method, params, timeoutMs, target);
 }
 
-export function notify(method: string, params: any = {}) {
-  if (!isNative) return;
-  void invoke('rpc', { method, params, target: activeTarget }).catch(() => {});
+export function notify(method: string, params: any = {}): Promise<void> {
+  if (!isNative) return Promise.resolve();
+  return invoke('rpc', { method, params, target: activeTarget }).then(() => undefined);
 }
 
 export function on(name: string, h: (d: any) => void) {
@@ -123,6 +125,7 @@ export const api = {
     if (!isNative) return Promise.resolve('');
     return invoke<string>('backup_save_finish', { id, ok });
   },
+  downloadCancelAll: () => isNative ? invoke<void>('backup_save_cancel_all') : Promise.resolve(),
   deleteBackup: (name: string, db?: string, port?: number) =>
     call<{ ok: boolean; name: string }>('backup.delete', { name, ...(db ? { db } : {}), ...(port ? { port } : {}) }),
   backupRun: (port: number, db: string, kind = 'FULL') =>
@@ -168,6 +171,17 @@ export const api = {
     return invoke<string>('update_console', { url, sha256, name, proxy, proxyType, signature });
   },
   /** 切换当前管理的 agent 目标（入口选定集群后调用）；浏览器 mock 环境下为空操作 */
+  /** 快速连接：Tauri 端原子完成切换目标、认证、保存 token；浏览器演示为 no-op */
+  quickConnect: (target: string, password: string) => {
+    if (!isNative) {
+      activeTarget = target;
+      return Promise.resolve({ ok: true } as { ok: boolean });
+    }
+    return invoke<{ ok: boolean }>('quick_connect', { target, password }).then((r) => {
+      activeTarget = target;
+      return r;
+    });
+  },
   setTarget: (ip: string) => {
     if (!isNative) return Promise.resolve(`mock://${ip}`);
     const prev = activeTarget;
