@@ -3,7 +3,7 @@ import { computed, onActivated, onMounted, ref, watch } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
-import type { HaNode, UpdateAsset, UpdateCheck, UpdatePlatformAssets, UpdateStatus } from '@/types';
+import type { ClusterStatus, HaNode, UpdateAsset, UpdateCheck, UpdatePlatformAssets, UpdateStatus } from '@/types';
 
 declare const __APP_VERSION__: string;
 const consoleVersion = __APP_VERSION__;
@@ -134,11 +134,32 @@ const agentCurrentVersion = computed(() => {
 });
 
 async function refreshClusterStatus() {
+  let st: ClusterStatus | null = null;
   try {
-    state.cluster = await api.status();
+    st = await api.status();
   } catch {
-    /* 离线时沿用当前状态 */
+    /* 当前选中节点可能在重启或离线：先用已有节点列表逐节点探测版本 */
   }
+  const baseNodes = st?.nodes ?? state.cluster?.nodes ?? [];
+  // cluster.status 里的 agentVersion 来自各节点本地缓存的成员表，另一节点刚重启升级后
+  // 可能还保留旧版本；这里直接向每台在线 agent 询问自身 app.info 校正版本和在线状态。
+  const targets = [...new Set(baseNodes.filter((n) => n?.ip).map((n) => `${n.ip}:${n.agentPort || 18630}`))];
+  const versions = new Map<string, string>();
+  await Promise.all(targets.map(async (target) => {
+    try {
+      const info = await api.infoAt(target, 3000);
+      const ver = String(info?.version || '').trim();
+      if (ver) versions.set(target, ver);
+    } catch { /* 节点离线或正在重启，保留原值 */ }
+  }));
+  for (const n of baseNodes) {
+    const ver = versions.get(`${n.ip}:${n.agentPort || 18630}`);
+    if (!ver) continue;
+    n.agentVersion = ver;
+    n.online = true;
+  }
+  if (st) state.cluster = st;
+  else if (state.cluster) state.cluster = { ...state.cluster, nodes: baseNodes };
 }
 
 async function doCheck(auto = false) {
