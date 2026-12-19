@@ -49,7 +49,7 @@ export function on(name: string, h: (d: any) => void) {
 }
 
 export const api = {
-  info: () => call('app.info'),
+  info: (timeoutMs = 3000) => call('app.info', {}, timeoutMs),
   status: (timeoutMs?: number) => call<ClusterStatus>('cluster.status', {}, timeoutMs ?? 30000),
   discover: () => call<HaNode[]>('cluster.discover'),
   /** 把控制台合并后的全量成员表推给 agent，保证各节点成员表互通（自动选主依赖它） */
@@ -149,11 +149,15 @@ export const api = {
     if (!isNative) return mockCall<UpdateCheck>('app.update.check', { proxy, proxyType }) as Promise<UpdateCheck>;
     return invoke<UpdateCheck>('update_check', { proxy, proxyType });
   },
-  updateStatus: () => call<UpdateStatus>('app.update.status', {}),
+  updateStatus: (target = '') => target
+    ? callAt<UpdateStatus>(target, 'app.update.status', {}, 30000)
+    : call<UpdateStatus>('app.update.status', {}),
   updateDownload: (url: string, name: string, sha256: string, size: number, signature = '') =>
     call<{ file: string; received: number }>('app.update.download', { url, name, sha256, size, signature }, 0),
-  updatePush: (id: string, index: number, total: number, base64: string) =>
-    call<{ received: number; total: number }>('app.update.push', { id, index, total, base64 }, 60000),
+  updatePush: (id: string, index: number, total: number, base64: string, target = '') =>
+    target
+      ? callAt<{ received: number; total: number }>(target, 'app.update.push', { id, index, total, base64 }, 30000)
+      : call<{ received: number; total: number }>('app.update.push', { id, index, total, base64 }, 30000),
   updateApply: (file: string, sha256: string, version: string, updaterFile = '', updaterSha = '', signature = '', updaterSignature = '') =>
     call<{ ok: boolean; log: string }>('app.update.apply', { file, sha256, version, updaterFile, updaterSha, signature, updaterSignature }, 60000),
   updateFetch: (url: string, name: string, sha256: string, proxy = '', proxyType = 'prefix', signature = '') => {

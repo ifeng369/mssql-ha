@@ -122,8 +122,9 @@ const consoleNeedsUpdate = computed(() => {
 });
 const agentNeedsUpdate = computed(() => {
   const c = check.value;
+  // 更新按钮只按在线 agent 的实际版本判断；后端 hasUpdate 表示控制端当前版本，不能用于 agent 节点
   if (!c || !hasAgentAssets.value) return false;
-  return c.hasUpdate || nodes.value.some((n) => n.online && needUpdate(n));
+  return nodes.value.some((n) => n.online && needUpdate(n));
 });
 const hasAnyUpdate = computed(() => consoleNeedsUpdate.value || agentNeedsUpdate.value);
 const agentCurrentVersion = computed(() => {
@@ -276,13 +277,23 @@ async function updateAgents() {
           log(`向节点 ${target} 分发 ${platform} 更新包…`);
           await api.setTarget(target);
           for (let i = 0; i < bundle.agentChunks.length; i++) {
-            await api.updatePush(safeName(bundle.agent.name), i, bundle.agentChunks.length, bundle.agentChunks[i]);
+            try {
+              await api.updatePush(safeName(bundle.agent.name), i, bundle.agentChunks.length, bundle.agentChunks[i], target);
+            } catch (e) {
+              throw new Error(`agent 包第 ${i + 1}/${bundle.agentChunks.length} 片分发失败：${e instanceof Error ? e.message : String(e)}`);
+            }
+            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.agentChunks.length) log(`agent 包分发 ${i + 1}/${bundle.agentChunks.length} 片`);
           }
-          const stA = await api.updateStatus();
+          const stA = await api.updateStatus(target);
           for (let i = 0; i < bundle.updaterChunks.length; i++) {
-            await api.updatePush(safeName(bundle.updater.name), i, bundle.updaterChunks.length, bundle.updaterChunks[i]);
+            try {
+              await api.updatePush(safeName(bundle.updater.name), i, bundle.updaterChunks.length, bundle.updaterChunks[i], target);
+            } catch (e) {
+              throw new Error(`updater 包第 ${i + 1}/${bundle.updaterChunks.length} 片分发失败：${e instanceof Error ? e.message : String(e)}`);
+            }
+            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.updaterChunks.length) log(`updater 包分发 ${i + 1}/${bundle.updaterChunks.length} 片`);
           }
-          const stU = await api.updateStatus();
+          const stU = await api.updateStatus(target);
           let applyErr: unknown = null;
           try {
             await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256, bundle.agent.signature || '', bundle.updater.signature || '');

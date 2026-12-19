@@ -109,12 +109,10 @@ async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Optio
         }
     };
     let token = app.state::<AgentToken>().0.lock().ok().map(|t| t.clone()).unwrap_or_default();
-    let client = if method == "cluster.auth" {
-        let s = app.state::<ConsolePins>().0.clone();
-        security::https_client_with_state(std::time::Duration::from_secs(30), s, true)?
-    } else {
-        security::https_client(std::time::Duration::from_secs(30))?
-    };
+    let pin_state = app.state::<ConsolePins>().0.clone();
+    // 普通 RPC 允许临时 pending（不落盘），避免已配置节点因 pin 键名/证书地址变化被全部判离线；
+    // pending 只在 cluster.auth 成功后提交，失败或扫描不会污染信任表。
+    let client = security::https_client_with_state(std::time::Duration::from_secs(30), pin_state, true)?;
     let mut req = client
         .post(url)
         .json(&serde_json::json!({ "method": method, "params": params }));
