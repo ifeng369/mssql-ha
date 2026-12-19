@@ -174,6 +174,10 @@ export const api = {
     if (!isNative) return Promise.resolve('mock://console-update.log');
     return invoke<string>('update_console', { url, sha256, name, proxy, proxyType, signature });
   },
+  clearAgentToken: () => {
+    if (!isNative) return Promise.resolve();
+    return invoke<void>('clear_agent_token');
+  },
   /** 切换当前管理的 agent 目标（入口选定集群后调用）；浏览器 mock 环境下为空操作 */
   /** 快速连接：Tauri 端原子完成切换目标、认证、保存 token；浏览器演示为 no-op */
   quickConnect: (target: string, password: string) => {

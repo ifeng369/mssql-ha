@@ -79,14 +79,17 @@ async fn set_agent_target(app: tauri::AppHandle, ip: String) -> Result<String, S
     // 仅允许 host[:port] 字符，防 SSRF 到 unix socket 之类；端口缺省 18630
     let (host, port) = parse_target(&ip)?;
     let url = format!("https://{}:{}/rpc", host, port);
-    let target_state = app.state::<AgentTarget>();
-    let mut target = target_state.0.lock().map_err(|_| "state locked".to_string())?;
-    // 切换目标后旧集群 token 立即失效，必须由新目标的 cluster.auth 重新写入
-    if *target != url {
-        if let Ok(mut token) = app.state::<AgentToken>().0.lock() { token.clear(); }
-    }
-    *target = url.clone();
+    // 同集群多节点轮询/分发会频繁切换目标，不能在这里清 token；
+    // 真正的集群切换在 quick_connect 中强制清理并重新认证。
+    *app.state::<AgentTarget>().0.lock().map_err(|_| "state locked".to_string())? = url.clone();
     Ok(url)
+}
+
+/// 显式清除当前管理 token（会话恢复重新认证、退出/失败路径使用）。
+#[tauri::command]
+fn clear_agent_token(app: tauri::AppHandle) -> Result<(), String> {
+    if let Ok(mut token) = app.state::<AgentToken>().0.lock() { token.clear(); }
+    Ok(())
 }
 
 #[tauri::command]
@@ -148,13 +151,11 @@ async fn quick_connect(app: tauri::AppHandle, target: String, password: String) 
     let (host, port) = parse_target(&target)?;
     let url = format!("https://{}:{}/rpc", host, port);
 
-    // 先切换目标并清掉旧 token；认证成功后再写入新 token。
+    // 进入/切换集群：先清掉旧集群 token，认证成功再写入新 token。
     let target_state = app.state::<AgentTarget>();
     {
         let mut t = target_state.0.lock().map_err(|_| "state locked".to_string())?;
-        if *t != url {
-            if let Ok(mut token) = app.state::<AgentToken>().0.lock() { token.clear(); }
-        }
+        if let Ok(mut token) = app.state::<AgentToken>().0.lock() { token.clear(); }
         *t = url.clone();
     }
 
@@ -1139,7 +1140,7 @@ pub fn run() {
         .manage(AgentToken(Mutex::new(String::new())))
         .manage(ConsolePins(std::sync::Arc::new(Mutex::new(security::ConsolePinState::load()))))
         .manage(BackupDownloads(Mutex::new(std::collections::HashMap::new())))
-        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, quick_connect, scan_online, scan_clusters, scan_joinable, update_check, update_console, update_fetch, update_read_local, backup_save_start, backup_save_chunk, backup_save_finish, backup_save_cancel_all, window_minimize, window_close])
+        .invoke_handler(tauri::generate_handler![rpc, set_agent_target, clear_agent_token, quick_connect, scan_online, scan_clusters, scan_joinable, update_check, update_console, update_fetch, update_read_local, backup_save_start, backup_save_chunk, backup_save_finish, backup_save_cancel_all, window_minimize, window_close])
         .run(tauri::generate_context!())
         .expect("tauri run failed");
 }

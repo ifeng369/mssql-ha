@@ -769,6 +769,8 @@ async function doJoin() {
       const draft = state.draft!;
       await api.setTarget(ip);
       const st = await api.create(draft.name, pass, needSa.value ? saUser.value.trim() : '', needSa.value ? saPass.value : '', selectedDbPort.value);
+      // create 后集群已设置密码，必须重新认证拿 token，否则紧接着的 cluster.status 会未授权
+      await api.quickConnect(ip, draft.pass);
       removeDraft(draft.name);
       saveKnown(ip, st.clusterName || draft.name, st.vipRw || '');
       showJoin.value = false;

@@ -350,7 +350,7 @@ async function updateAgents() {
           :disabled="checking"
           @enter="doCheck()"
         />
-        <t-button theme="primary" :loading="checking" @click="doCheck()">检查更新</t-button>
+        <t-button class="check-update-btn" theme="primary" :loading="checking" @click="doCheck()">检查更新</t-button>
       </div>
       <div class="muted">当前控制端版本 v{{ consoleVersion }}；检查更新会读取最新版本清单（支持 GitHub 代理加速）。</div>
       <div v-if="!isNative" class="muted">当前为浏览器/模拟模式，控制端自更新只能在桌面端执行。</div>
@@ -441,6 +441,16 @@ async function updateAgents() {
 .proxy-row > :first-child {
   flex: 1;
   min-width: 0;
+}
+.check-update-btn,
+.check-update-btn.t-button {
+  padding-left: 15px !important;
+  padding-right: 15px !important;
+  flex: 0 0 auto;
+}
+.check-update-btn :deep(.t-button) {
+  padding-left: 15px !important;
+  padding-right: 15px !important;
 }
 .muted {
   font-size: 13px;

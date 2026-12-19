@@ -85,6 +85,7 @@ export async function initApp() {
       if (sel?.ip && sessionStorage.getItem(`mssqlha-authed-${sel.ip}`) === '1') {
         const pass = sessionStorage.getItem(`mssqlha-pass-${sel.ip}`) || '';
         await api.setTarget(sel.ip);
+        await api.clearAgentToken();
         // 刷新/HMR 后重新认证：会话标记只能控制路由，不能代替 Bearer token
         const auth = await api.auth<{ ok?: boolean }>(pass, '').catch(() => null);
         if (auth?.ok === false || (!auth && pass)) throw new Error('会话认证已失效，请重新进入集群');
