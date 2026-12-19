@@ -221,15 +221,21 @@ async function updateAgents() {
   if (agentBusy.value || !check.value) return;
   const latest = check.value.latest;
   await refreshClusterStatus();
-  const targets = nodes.value.filter((n) => n.online && needUpdate(n));
+  const outdated = nodes.value.filter((n) => needUpdate(n));
+  const targets = outdated.filter((n) => n.online);
+  const offline = outdated.filter((n) => !n.online);
   if (!targets.length) {
-    MessagePlugin.success('所有在线 agent 节点已是最新版本');
+    relayLog.value = [];
+    for (const n of offline) log(`节点 ${n.ip} 当前离线，跳过在线更新`);
+    if (offline.length) MessagePlugin.warning('其余旧版本 agent 当前离线，无法在线更新');
+    else MessagePlugin.success('所有在线 agent 节点已是最新版本');
     return;
   }
   const agentsMap = check.value.agents || {};
   const prevTarget = state.selectedIp;
   agentBusy.value = true;
   relayLog.value = [];
+  for (const n of offline) log(`节点 ${n.ip} 当前离线，跳过在线更新`);
   try {
     const byPlatform = new Map<string, HaNode[]>();
     for (const n of targets) {
@@ -251,7 +257,8 @@ async function updateAgents() {
       MessagePlugin.warning('没有可自动更新的原生平台节点');
       return;
     }
-    log(`开始更新 agent，目标版本 ${latest}，涉及 ${byPlatform.size} 个平台`);
+    const targetCount = [...byPlatform.values()].reduce((sum, list) => sum + list.length, 0);
+    log(`开始更新 agent，目标版本 ${latest}，共 ${targetCount} 个节点，涉及 ${byPlatform.size} 个平台`);
     const prepared = new Map<string, PreparedPlatform>();
     for (const [platform, list] of byPlatform) {
       const assets = agentsMap[platform];
@@ -268,13 +275,15 @@ async function updateAgents() {
       log(`${platform} 平台更新包就绪（agent ${agentChunks.length} 片，updater ${updaterChunks.length} 片）`);
     }
     let okCount = 0;
+    let processed = 0;
     for (const [platform, list] of byPlatform) {
       const bundle = prepared.get(platform);
       if (!bundle) continue;
       for (const n of list) {
         const target = `${n.ip}:${n.agentPort || 18630}`;
+        processed += 1;
         try {
-          log(`向节点 ${target} 分发 ${platform} 更新包…`);
+          log(`向节点 ${target} 分发 ${platform} 更新包…（${processed}/${targetCount}）`);
           await api.setTarget(target);
           for (let i = 0; i < bundle.agentChunks.length; i++) {
             try {
@@ -282,7 +291,7 @@ async function updateAgents() {
             } catch (e) {
               throw new Error(`agent 包第 ${i + 1}/${bundle.agentChunks.length} 片分发失败：${e instanceof Error ? e.message : String(e)}`);
             }
-            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.agentChunks.length) log(`agent 包分发 ${i + 1}/${bundle.agentChunks.length} 片`);
+            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.agentChunks.length) log(`agent ${n.ip} 包分发 ${i + 1}/${bundle.agentChunks.length} 片`);
           }
           const stA = await api.updateStatus(target);
           for (let i = 0; i < bundle.updaterChunks.length; i++) {
@@ -291,7 +300,7 @@ async function updateAgents() {
             } catch (e) {
               throw new Error(`updater 包第 ${i + 1}/${bundle.updaterChunks.length} 片分发失败：${e instanceof Error ? e.message : String(e)}`);
             }
-            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.updaterChunks.length) log(`updater 包分发 ${i + 1}/${bundle.updaterChunks.length} 片`);
+            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.updaterChunks.length) log(`updater ${n.ip} 包分发 ${i + 1}/${bundle.updaterChunks.length} 片`);
           }
           const stU = await api.updateStatus(target);
           let applyErr: unknown = null;
@@ -326,7 +335,7 @@ async function updateAgents() {
       try { await api.setTarget(prevTarget); } catch { /* 选中节点重启中 */ }
     }
     await refreshClusterStatus();
-    if (okCount) MessagePlugin.success(`已向 ${okCount} 个节点分发 agent 更新`);
+    if (okCount) MessagePlugin.success(`已向 ${okCount}/${targetCount} 个节点分发 agent 更新`);
     else MessagePlugin.warning('没有节点成功分发更新，请查看日志');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
