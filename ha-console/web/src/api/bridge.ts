@@ -71,6 +71,9 @@ export const api = {
     call<ClusterStatus>('cluster.create', { name, password, ...(saUser ? { saUser } : {}), ...(saPassword ? { saPassword } : {}), ...(dbPort ? { dbPort } : {}) }, 180000),
   /** 初始化/复检节点数据库：agent 自动建 Ha 用户，失败再带 SA 账号密码重试 */
   removeNode: (ip: string, dbPort?: number) => call<ClusterStatus>('cluster.removeNode', { ip, dbPort }, 30000),
+  /** 直接向指定 agent 发移除实例请求，避免并行更新多个节点时互相覆盖全局 target */
+  removeNodeAt: (target: string, ip: string, dbPort?: number) =>
+    callAt<ClusterStatus>(target, 'cluster.removeNode', { ip, ...(dbPort ? { dbPort } : {}) }, 15000),
   verifyNode: (ip: string, password: string, saUser = '', saPassword = '', dbPort?: number) =>
     call<{ node: HaNode; mssql: any[]; dbRunning: boolean }>('cluster.verifyNode', { ip, password, ...(saUser ? { saUser } : {}), ...(saPassword ? { saPassword } : {}), ...(dbPort ? { dbPort } : {}) }, 180000),
   /** 发现本机运行中的数据库实例（原生 / Docker / Podman） */
@@ -149,9 +152,9 @@ export const api = {
     if (!isNative) return mockCall<UpdateCheck>('app.update.check', { proxy, proxyType }) as Promise<UpdateCheck>;
     return invoke<UpdateCheck>('update_check', { proxy, proxyType });
   },
-  updateStatus: (target = '') => target
-    ? callAt<UpdateStatus>(target, 'app.update.status', {}, 30000)
-    : call<UpdateStatus>('app.update.status', {}),
+  updateStatus: (target = '', timeoutMs = 30000) => target
+    ? callAt<UpdateStatus>(target, 'app.update.status', {}, timeoutMs)
+    : call<UpdateStatus>('app.update.status', {}, timeoutMs),
   updateDownload: (url: string, name: string, sha256: string, size: number, signature = '') =>
     call<{ file: string; received: number }>('app.update.download', { url, name, sha256, size, signature }, 0),
   updatePush: (id: string, index: number, total: number, base64: string, target = '') =>

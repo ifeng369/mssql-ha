@@ -296,10 +296,17 @@ pub async fn download_pkg(st: &Arc<AppState>, url: &str, name: &str, sha: &str, 
     Ok(json!({ "file": target.to_string_lossy(), "received": received }))
 }
 
-/// app.update.push：控制台内网分发（无外网节点用），分片 base64 追加到 push-<id>.bin
+/// 分发分片大小：与控制台 `readAll` 每次读取 1 MiB 后 base64 编码保持一致。
+/// 按 index 定位写入而不是盲目追加，超时重试同一片不会导致文件重复拼接。
+pub const PUSH_CHUNK_SIZE: u64 = 1 << 20;
+
+/// app.update.push：控制台内网分发（无外网节点用），分片 base64 按 index 写入 push-<id>.bin
 pub async fn push_chunk(st: &Arc<AppState>, id: &str, index: u64, total: u64, b64: &str) -> Result<Value, String> {
     if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("分发 id 非法".into());
+    }
+    if total == 0 || index >= total {
+        return Err("分片序号非法".into());
     }
     // base64 解码（无新依赖，手写表）
     let raw = decode_b64(b64)?;
@@ -307,13 +314,31 @@ pub async fn push_chunk(st: &Arc<AppState>, id: &str, index: u64, total: u64, b6
     if index == 0 {
         let _ = std::fs::remove_file(&path);
     }
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+    let offset = index * PUSH_CHUNK_SIZE;
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().create(true).write(true).open(&path)
         .map_err(|e| format!("写入分发包失败：{}", e))?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if offset > file_len {
+        return Err(format!("分片乱序：第 {} 片之前缺少数据", index + 1));
+    }
+    f.seek(SeekFrom::Start(offset)).map_err(|e| format!("写入分发包失败：{}", e))?;
     f.write_all(&raw).map_err(|e| format!("写入分发包失败：{}", e))?;
+    if index + 1 == total {
+        let end = offset + raw.len() as u64;
+        f.set_len(end).map_err(|e| format!("写入分发包失败：{}", e))?;
+    }
+    let file_str = path.to_string_lossy().to_string();
     {
         let mut p = st.update_prog.lock().await;
-        *p = UpdateProgress { phase: "downloading".into(), received: index + 1, total, file: path.to_string_lossy().to_string(), ..Default::default() };
+        let prev = if p.file == file_str { p.received } else { 0 };
+        *p = UpdateProgress {
+            phase: "downloading".into(),
+            received: prev.max(index + 1),
+            total,
+            file: file_str,
+            ..Default::default()
+        };
     }
     Ok(json!({ "received": index + 1, "total": total }))
 }

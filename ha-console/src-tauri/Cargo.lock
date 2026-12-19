@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "mssqlha-console"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

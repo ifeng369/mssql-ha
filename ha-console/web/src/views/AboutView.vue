@@ -3,7 +3,7 @@ import { computed, onActivated, onMounted, ref, watch } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { api, isNative } from '@/api/bridge';
 import { state } from '@/stores/app';
-import type { HaNode, UpdateAsset, UpdateCheck, UpdatePlatformAssets } from '@/types';
+import type { HaNode, UpdateAsset, UpdateCheck, UpdatePlatformAssets, UpdateStatus } from '@/types';
 
 declare const __APP_VERSION__: string;
 const consoleVersion = __APP_VERSION__;
@@ -195,6 +195,13 @@ function nodePlatform(n: HaNode): 'windows' | 'linux' | null {
 
 const safeName = (n: string) => n.replace(/[^A-Za-z0-9-_]/g, '-') || 'update.bin';
 
+/** 分片 id 带上包 SHA 前 12 位，避免把上一个版本的残留分片当成当前包的续传依据 */
+function pushId(name: string, sha256: string): string {
+  const base = safeName(name).slice(0, 48);
+  const tag = (sha256 || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 12);
+  return tag ? `${base}-${tag}` : base;
+}
+
 async function readAll(file: string): Promise<string[]> {
   const chunks: string[] = [];
   let offset = 0;
@@ -207,6 +214,78 @@ async function readAll(file: string): Promise<string[]> {
   return chunks;
 }
 
+function baseFileName(file: string): string {
+  return String(file || '').replace(/\\/g, '/').split('/').pop() || '';
+}
+
+/** 让旧版 agent 也能安全续传/重试：它在收到分片后才会把 received 推进到 index+1 */
+async function waitChunkAccepted(target: string, fileName: string, index: number, total: number): Promise<boolean> {
+  for (let k = 0; k < 6; k++) {
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    try {
+      const st: UpdateStatus = await api.updateStatus(target, 5000);
+      const rec = Number(st?.received) || 0;
+      if (baseFileName(st?.file) === fileName && rec >= index + 1 && rec <= total) return true;
+    } catch {
+      /* 节点忙或重启中，继续等状态 */
+    }
+  }
+  return false;
+}
+
+/**
+ * 分发一个更新包的所有分片：
+ * - 先按节点当前 updateStatus 决定续传起点（重试更新时不必从第 1 片重来）
+ * - 单片超时先查状态确认是否已在节点落盘，避免对旧版 agent 重复追加
+ * - 失败自动退避重试，最终仍失败才抛出带片号的错误
+ */
+async function pushPackageChunks(
+  target: string,
+  ip: string,
+  kind: 'agent' | 'updater',
+  id: string,
+  chunks: string[],
+): Promise<void> {
+  const total = chunks.length;
+  const fileName = `push-${id}.bin`;
+  let start = 0;
+  try {
+    const st: UpdateStatus = await api.updateStatus(target, 5000);
+    const rec = Number(st?.received) || 0;
+    if (baseFileName(st?.file) === fileName && st?.phase === 'downloading' && rec > 0 && rec <= total) {
+      start = rec;
+      if (start < total) log(`${kind} ${ip} 从第 ${start + 1}/${total} 片继续分发`);
+      else log(`${kind} ${ip} 已收到全部分片（${total}/${total}）`);
+    }
+  } catch {
+    /* 读取状态失败则从头分发 */
+  }
+
+  const maxAttempts = 4;
+  for (let i = start; i < total; i++) {
+    let accepted = false;
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts && !accepted; attempt++) {
+      try {
+        await api.updatePush(id, i, total, chunks[i], target);
+        accepted = true;
+      } catch (e) {
+        lastErr = e;
+        log(`${kind} ${ip} 第 ${i + 1}/${total} 片分发失败：${e instanceof Error ? e.message : String(e)}，核对节点进度`);
+        accepted = await waitChunkAccepted(target, fileName, i, total);
+        if (!accepted && attempt < maxAttempts) {
+          log(`${kind} ${ip} 第 ${i + 1}/${total} 片未写入，重试（${attempt}/${maxAttempts - 1}）`);
+          await new Promise((resolve) => setTimeout(resolve, attempt * 1200));
+        }
+      }
+    }
+    if (!accepted) {
+      throw new Error(`${kind} 包第 ${i + 1}/${total} 片分发失败：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+    }
+    if (i === 0 || (i + 1) % 10 === 0 || i + 1 === total) log(`${kind} ${ip} 包分发 ${i + 1}/${total} 片`);
+  }
+}
+
 interface PreparedPlatform {
   agent: UpdateAsset;
   updater: UpdateAsset;
@@ -216,25 +295,24 @@ interface PreparedPlatform {
 
 /** 按节点平台下载多平台 agent/updater 包，再逐节点分发执行更新 */
 async function updateAgents() {
-  if (agentBusy.value || !check.value) return;
+  if (agentBusy.value || consoleBusy.value || !check.value) return;
   const latest = check.value.latest;
-  await refreshClusterStatus();
-  const outdated = nodes.value.filter((n) => needUpdate(n));
-  const targets = outdated.filter((n) => n.online);
-  const offline = outdated.filter((n) => !n.online);
-  if (!targets.length) {
-    relayLog.value = [];
-    for (const n of offline) log(`节点 ${n.ip} 当前离线，跳过在线更新`);
-    if (offline.length) MessagePlugin.warning('其余旧版本 agent 当前离线，无法在线更新');
-    else MessagePlugin.success('所有在线 agent 节点已是最新版本');
-    return;
-  }
   const agentsMap = check.value.agents || {};
   const prevTarget = state.selectedIp;
+  // 点击后立即禁用按钮，直到所有目标节点的分发、重启验证与最终状态刷新全部结束
   agentBusy.value = true;
   relayLog.value = [];
-  for (const n of offline) log(`节点 ${n.ip} 当前离线，跳过在线更新`);
   try {
+    await refreshClusterStatus();
+    const outdated = nodes.value.filter((n) => needUpdate(n));
+    const targets = outdated.filter((n) => n.online);
+    const offline = outdated.filter((n) => !n.online);
+    for (const n of offline) log(`节点 ${n.ip} 当前离线，跳过在线更新`);
+    if (!targets.length) {
+      if (offline.length) MessagePlugin.warning('其余旧版本 agent 当前离线，无法在线更新');
+      else MessagePlugin.success('所有在线 agent 节点已是最新版本');
+      return;
+    }
     const byPlatform = new Map<string, HaNode[]>();
     for (const n of targets) {
       const rawOs = (n.os || '').toLowerCase();
@@ -283,23 +361,11 @@ async function updateAgents() {
         try {
           log(`向节点 ${target} 分发 ${platform} 更新包…（${processed}/${targetCount}）`);
           await api.setTarget(target);
-          for (let i = 0; i < bundle.agentChunks.length; i++) {
-            try {
-              await api.updatePush(safeName(bundle.agent.name), i, bundle.agentChunks.length, bundle.agentChunks[i], target);
-            } catch (e) {
-              throw new Error(`agent 包第 ${i + 1}/${bundle.agentChunks.length} 片分发失败：${e instanceof Error ? e.message : String(e)}`);
-            }
-            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.agentChunks.length) log(`agent ${n.ip} 包分发 ${i + 1}/${bundle.agentChunks.length} 片`);
-          }
+          const agentId = pushId(bundle.agent.name, bundle.agent.sha256);
+          const updaterId = pushId(bundle.updater.name, bundle.updater.sha256);
+          await pushPackageChunks(target, n.ip, 'agent', agentId, bundle.agentChunks);
           const stA = await api.updateStatus(target);
-          for (let i = 0; i < bundle.updaterChunks.length; i++) {
-            try {
-              await api.updatePush(safeName(bundle.updater.name), i, bundle.updaterChunks.length, bundle.updaterChunks[i], target);
-            } catch (e) {
-              throw new Error(`updater 包第 ${i + 1}/${bundle.updaterChunks.length} 片分发失败：${e instanceof Error ? e.message : String(e)}`);
-            }
-            if (i === 0 || (i + 1) % 10 === 0 || i + 1 === bundle.updaterChunks.length) log(`updater ${n.ip} 包分发 ${i + 1}/${bundle.updaterChunks.length} 片`);
-          }
+          await pushPackageChunks(target, n.ip, 'updater', updaterId, bundle.updaterChunks);
           const stU = await api.updateStatus(target);
           let applyErr: unknown = null;
           try {
@@ -333,11 +399,15 @@ async function updateAgents() {
       try { await api.setTarget(prevTarget); } catch { /* 选中节点重启中 */ }
     }
     await refreshClusterStatus();
-    if (okCount) MessagePlugin.success(`已向 ${okCount}/${targetCount} 个节点分发 agent 更新`);
+    if (okCount === targetCount) MessagePlugin.success(`全部 ${targetCount} 个节点已更新到 ${latest}`);
+    else if (okCount) MessagePlugin.warning(`仅 ${okCount}/${targetCount} 个节点更新成功，其余节点可再次点击更新续传`);
     else MessagePlugin.warning('没有节点成功分发更新，请查看日志');
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
+    if (prevTarget) {
+      try { await api.setTarget(prevTarget); } catch { /* 选中节点重启中 */ }
+    }
     agentBusy.value = false;
   }
 }
@@ -385,8 +455,8 @@ async function updateAgents() {
           <div class="update-name">agent端 <span style="margin-left: 8px; font-size: 12px; font-weight: 400; color: #4e5969">当前 {{ agentCurrentVersion }}</span></div>
           <div class="muted">先将 Windows/Linux 对应平台的 agent 与 updater 更新包下载到本机，再分发给所有在线原生 agent 节点执行更新</div>
         </div>
-        <t-button theme="primary" :loading="agentBusy" :disabled="consoleBusy" @click="updateAgents">
-          更新
+        <t-button theme="primary" :loading="agentBusy" :disabled="consoleBusy || agentBusy || checking" @click="updateAgents">
+          {{ agentBusy ? '更新中…' : '更新' }}
         </t-button>
       </div>
 

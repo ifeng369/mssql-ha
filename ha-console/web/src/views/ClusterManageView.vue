@@ -470,10 +470,16 @@ const dbInstCache = new Map<string, { at: number; list: DbInstance[] }>();
 const agentProbeCache = new Map<string, ClusterStatus>();
 const agentProbeFails = new Map<string, number>();
 let refreshInFlight = false;
+let suppressPollRefresh = false;
+let refreshEpoch = 0;
 async function refresh(showLoading = true) {
   if (isDraft.value) return; // 草稿集群没有 agent 可连
+  // 移除实例期间暂停轮询刷新，避免用旧节点表覆盖正在同步删除结果的各 agent
+  if (suppressPollRefresh) return;
   if (refreshInFlight) return;
   refreshInFlight = true;
+  const epoch = refreshEpoch;
+  const isStale = () => suppressPollRefresh || epoch !== refreshEpoch;
   if (showLoading) loading.value = true;
   try {
     const selfIp = state.selectedIp || '';
@@ -641,6 +647,7 @@ async function refresh(showLoading = true) {
       if (vipPick.gateway) target.vipGateway = vipPick.gateway;
     };
     if (selfRaw.value) { try { await api.setTarget(selfRaw.value); } catch {} }
+    if (isStale()) return;
     // 成员表互通：控制台持有全量视图，定期推给各 agent（自动选主 / 只读 VIP 需要各节点认识彼此）
     {
       const sig = nodes.map((n) => `${n.ip}:${nodePort(n)}:${n.id}`).sort().join('|');
@@ -650,6 +657,7 @@ async function refresh(showLoading = true) {
         lastSyncAt = now;
         for (const ip of [...new Set(nodes.map((n) => n.ip))]) {
           if (!agentState.get(ip)) continue;
+          if (isStale()) return;
           try {
             await api.setTarget(ipTarget(ip));
             await api.syncNodes(nodes);
@@ -658,6 +666,7 @@ async function refresh(showLoading = true) {
         if (selfRaw.value) { try { await api.setTarget(selfRaw.value); } catch {} }
       }
     }
+    if (isStale()) return;
     if (st) {
       applyVip(st);
       if (!st.vipRw && state.cluster?.vipRw) st.vipRw = state.cluster.vipRw;
@@ -1003,19 +1012,26 @@ function instanceRole(inst: DbInstance): string {
   return n?.role || 'secondary';
 }
 /** 已登记实例：即使 agent 离线/实例已不在也要显示，否则残留节点无法移除 */
+function instanceKindFromKey(instanceKey: string, fallbackKind: string): string {
+  const head = (instanceKey || '').split(':')[0].toLowerCase();
+  if (head === 'docker' || head === 'podman' || head === 'native') return head;
+  return fallbackKind;
+}
 function registeredInstances(node: HaNode | null): DetailInstance[] {
   if (!node) return [];
   return (state.cluster?.nodes ?? [])
     .filter((n) => n.ip === node.ip)
     .map((n) => {
       const p = nodePort(n) || 0;
+      const fallbackKind = n.mssql?.some((c) => c.container === 'podman') ? 'podman' : n.mssql?.some((c) => c.container) ? 'docker' : 'native';
       return {
         id: `registered:${n.ip}:${p}`,
         ip: n.ip,
         hostPort: p,
         dbPort: p,
-        kind: n.mssql?.some((c) => c.container === 'podman') ? 'podman' : n.mssql?.some((c) => c.container) ? 'docker' : 'native',
-        name: n.instanceKey || n.hostname || n.mssqlVersion || '已登记实例',
+        kind: instanceKindFromKey(n.instanceKey || '', fallbackKind),
+        // 不直接用原始 instanceKey 当显示名，统一交给 instanceDisplayName 解析成友好名称
+        name: '',
         instanceKey: n.instanceKey || '',
         running: n.dbRunning !== false,
         joined: true,
@@ -1031,10 +1047,16 @@ function instanceDisplayName(inst: DetailInstance): string {
   const key = (inst.instanceKey || '').trim();
   if (key) {
     const parts = key.split(':');
+    // docker:<容器名>:<端口> / podman:<容器名>:<端口> / native:default:<端口>
+    if (parts.length >= 3) {
+      const kind = parts[0].toLowerCase();
+      const inner = parts.slice(1, -1).join(':').trim();
+      if (inner && inner.toLowerCase() !== 'default') return inner;
+      if (kind === 'native') return '默认实例';
+    }
     if (parts[0] === 'native' && parts[1] && parts[1] !== 'default') return parts[1];
-    return key;
   }
-  return '-';
+  return '已登记实例';
 }
 function mergeDetailInstances(discovered: DbInstance[], checked = false): DetailInstance[] {
   const node = selectedNode.value;
@@ -1050,18 +1072,25 @@ function mergeDetailInstances(discovered: DbInstance[], checked = false): Detail
 }
 async function loadDetailInstances() {
   const node = selectedNode.value;
-  detailInstances.value = mergeDetailInstances([]);
-  if (!node) { detailLoading.value = false; return; }
+  if (!node) { detailInstances.value = []; detailLoading.value = false; return; }
   detailLoading.value = true;
+  if (node.online === false) {
+    // 离线节点无法自动发现，只能显示已登记实例（用于移除残留节点）
+    detailInstances.value = mergeDetailInstances([], false);
+    detailLoading.value = false;
+    return;
+  }
+  // 在线节点先不渲染占位行，避免先闪出 instanceKey 原始值/错误的系统类型；
+  // 等 dbInstances 返回后一次性显示正确的实例名称与系统类型。
+  detailInstances.value = [];
   try {
-    if (node.online !== false) {
-      await api.setTarget(nodeTarget(node));
-      const info = await api.info().catch(() => null);
-      detailAgentInfo.value = info;
-      const r = await api.dbInstances();
-      detailInstances.value = mergeDetailInstances(r.instances ?? [], true);
-    }
+    await api.setTarget(nodeTarget(node));
+    const info = await api.info().catch(() => null);
+    detailAgentInfo.value = info;
+    const r = await api.dbInstances();
+    detailInstances.value = mergeDetailInstances(r.instances ?? [], true);
   } catch (e) {
+    detailInstances.value = mergeDetailInstances([], false);
     const msg = e instanceof Error ? e.message : String(e);
     if (msg.includes('未知方法') || msg.toLowerCase().includes('unknown method')) {
       MessagePlugin.info('该节点 agent 版本过旧，无法列出新增实例；已登记实例仍可移除');
@@ -1073,13 +1102,22 @@ async function loadDetailInstances() {
   }
 }
 function openNodeDetail() {
-  detailInstances.value = mergeDetailInstances([]);
+  detailInstances.value = [];
   detailAgentInfo.value = null;
+  detailLoading.value = true;
   showDetail.value = true;
   void loadDetailInstances();
 }
 const removeTarget = ref<{ ip: string; port?: number } | null>(null);
+const removingInstanceKey = ref('');
+function instanceRowKey(row: { ip: string; hostPort?: number }) {
+  return `${row.ip}:${Number(row.hostPort) || 0}`;
+}
+function isRemovingInstance(row: { ip: string; hostPort?: number }) {
+  return !!removingInstanceKey.value && removingInstanceKey.value === instanceRowKey(row);
+}
 function askRemoveInstance(row: DbInstance) {
+  if (busy.value || removingInstanceKey.value) return;
   selectedKeys.value = [`${row.ip}:${row.hostPort}`];
   removeTarget.value = { ip: row.ip, port: row.hostPort || undefined };
   showRemove.value = true;
@@ -1091,27 +1129,73 @@ async function removeNode() {
     : selectedNode.value
       ? { ip: selectedNode.value.ip, port: nodePort(selectedNode.value) }
       : null;
-  if (!node) return;
+  if (!node || busy.value) return;
+  // 需要通知集群内所有节点各自的 agent 删除该实例，而不是只发给被移除实例所在的 agent
+  const targets = [...new Set(
+    (state.cluster?.nodes ?? [])
+      .filter((n) => n?.ip && n.online !== false)
+      .map((n) => nodeTarget(n)),
+  )];
+  if (selfRaw.value && !targets.includes(selfRaw.value)) targets.push(selfRaw.value);
+  if (!targets.length) {
+    MessagePlugin.warning('当前没有可连接的节点 agent，无法移除实例');
+    return;
+  }
+  const key = `${node.ip}:${node.port || 0}`;
   busy.value = true;
+  removingInstanceKey.value = key;
+  suppressPollRefresh = true;
+  refreshEpoch += 1; // 使删除开始前已在途的刷新失效，避免它把旧节点表写回/同步给各 agent
   try {
-    try {
-      await api.setTarget(ipTarget(node.ip));
-      state.cluster = await api.removeNode(node.ip, node.port || undefined);
-    } catch (e) {
-      // 节点不在代理端（如仅前端额外实例），仍从本地视图移除
+    // 并行通知所有节点；每个请求显式指定 target，全部结束后才结束 loading
+    const results = await Promise.all(targets.map(async (target) => {
+      try {
+        await api.removeNodeAt(target, node.ip, node.port || undefined);
+        return { target, ok: true as const };
+      } catch (e) {
+        return { target, ok: false as const, error: e instanceof Error ? e.message : String(e) };
+      }
+    }));
+    const failed = results.filter((r) => !r.ok);
+    const removedIp = node.ip;
+    const removedPort = node.port || 0;
+    if (!failed.length) {
+      // 本地先按目标实例剔除，随后 refresh 会从各节点重新汇总真正的集群节点表
+      if (state.cluster?.nodes) {
+        state.cluster.nodes = state.cluster.nodes.filter((n) => !(n.ip === removedIp && (removedPort === 0 || nodePort(n) === removedPort)));
+      }
+      removeTarget.value = null;
     }
-    if (state.cluster?.nodes) {
-      state.cluster.nodes = state.cluster.nodes.filter((n) => !(n.ip === node.ip && (node.port === 0 || nodePort(n) === node.port)));
+    // 允许 refresh 执行，并保持 loading 直到实例列表和集群节点都刷新完成
+    suppressPollRefresh = false;
+    // 等可能仍在途的旧刷新退出（它已被 epoch 判定为过期，不会再写状态或 syncNodes）
+    for (let i = 0; i < 60 && refreshInFlight; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    selectedKeys.value = [];
-    removeTarget.value = null;
-    showDetail.value = false;
-    MessagePlugin.success(`已移除节点 ${node.ip}${node.port ? `:${node.port}` : ''}`);
-    await refresh();
+    await refresh(false);
+    if (showDetail.value) {
+      const sameIp = (state.cluster?.nodes ?? []).find((n) => n.ip === removedIp);
+      if (sameIp) {
+        selectedKeys.value = [`${sameIp.ip}:${nodePort(sameIp)}`];
+        await loadDetailInstances();
+      } else {
+        showDetail.value = false;
+      }
+    }
+    if (failed.length) {
+      const detail = failed.map((f) => `${f.target}：${f.error}`).join('；');
+      MessagePlugin.error(`移除未在所有节点完成，${failed.length}/${targets.length} 个节点失败：${detail}`);
+    } else {
+      selectedKeys.value = [];
+      removeTarget.value = null;
+      MessagePlugin.success(`已从全部 ${targets.length} 个节点移除实例 ${node.ip}${node.port ? `:${node.port}` : ''}`);
+    }
   } catch (e) {
     MessagePlugin.error(e instanceof Error ? e.message : String(e));
   } finally {
+    suppressPollRefresh = false;
     busy.value = false;
+    removingInstanceKey.value = '';
     showRemove.value = false;
   }
 }
@@ -1439,7 +1523,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
             <template #name="{ row }">{{ instanceDisplayName(row) }}</template>
             <template #op="{ row }">
               <t-tag v-if="isOtherCluster(row)" size="small" theme="warning" variant="outline" :title="row.ownerClusterName || row.ownerClusterId">{{ row.ownerClusterName ? `${row.ownerClusterName}` : '其他集群' }}</t-tag>
-              <t-button v-else-if="isJoinedInstance(row)" size="small" variant="outline" theme="danger" :disabled="busy" @click="askRemoveInstance(row)">移除</t-button>
+              <t-button v-else-if="isJoinedInstance(row)" size="small" variant="outline" theme="danger" :loading="isRemovingInstance(row)" :disabled="busy || !!removingInstanceKey" @click="askRemoveInstance(row)">移除</t-button>
               <t-button v-else size="small" variant="outline" theme="primary" :disabled="!row.selectable || busy" @click="initNode(selectedNode!, undefined, row.hostPort)">
                 加入
               </t-button>
@@ -1483,7 +1567,8 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
     </t-dialog>
     <!-- 移除节点确认 -->
     <t-dialog v-model:visible="showRemove" header="移除节点" width="420px" placement="center" :on-confirm="removeNode" confirm-btn="移除" :confirm-loading="busy" :cancel-btn="{ content: '取消', disabled: busy }" :close-btn="!busy" :close-on-overlay-click="!busy" :close-on-esc-keydown="!busy">
-      <div style="padding:6px 0">确认移除节点 {{ selectedNode?.ip }}:{{ selectedNode ? nodePort(selectedNode) : '' }}？</div>
+      <div style="padding:6px 0">确认移除节点 {{ removeTarget?.ip ?? selectedNode?.ip }}:{{ removeTarget?.port || (selectedNode ? nodePort(selectedNode) : '') }}？</div>
+      <div v-if="busy" style="font-size:12.5px;color:#8a94a6">正在通知所有节点删除该实例并刷新集群状态，请稍候…</div>
     </t-dialog>
   </section>
 </template>
