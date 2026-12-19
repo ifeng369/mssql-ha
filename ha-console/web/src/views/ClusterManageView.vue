@@ -53,7 +53,8 @@ function ipTarget(ip: string): string {
 const dbInstances = ref<DbInstance[]>([]);
 const dbLoading = ref(false);
 const selectedDbPort = ref<number | undefined>(undefined);
-const detailInstances = ref<DbInstance[]>([]);
+type DetailInstance = DbInstance & { instanceKey?: string; missing?: boolean };
+const detailInstances = ref<DetailInstance[]>([]);
 const detailAgentInfo = ref<{ port?: number; version?: string; os?: string } | null>(null);
 const detailLoading = ref(false);
 const targetOs = ref('');
@@ -88,10 +89,14 @@ type NodeHealth = 'online' | 'ready' | 'undeployed' | 'dbdown' | 'offline' | 'sy
 const SYNC_LAG_WARN_SEC = 30;
 // 优先判 agent 存活，再看数据库进程，最后看 Ha 用户验证结果；主状态只表达节点可用性，
 // 普通同步中不提升为主状态，同步异常/延迟持续超阈值才在主状态提示
+function nodeDeployed(n?: HaNode | null): boolean {
+  if (!n) return false;
+  return !!n.mssqlDeployed || (n.dbRunning !== false && (n.mssql ?? []).some((c) => c.ok));
+}
 function health(n: HaNode): NodeHealth {
   if (!n.online) return 'offline';
   if (n.dbRunning === false) return 'dbdown';
-  if (!n.mssqlDeployed) return 'undeployed';
+  if (!nodeDeployed(n)) return 'undeployed';
   if (state.cluster?.phase !== 'operational') return 'ready';
   if (n.syncState === 'error') return 'sync_error';
   if (n.syncState === 'syncing' && (n.syncLagSec ?? 0) > SYNC_LAG_WARN_SEC) return 'sync_lag';
@@ -128,7 +133,7 @@ function syncChannelLabel(ch?: string): string {
   return ch || '未启用';
 }
 function syncStateLabel(n?: HaNode): string {
-  if (n && n.online === false) return '离线';
+  if (!n || n.online === false || n.dbRunning === false) return '已停止';
   const s = n?.syncState;
   if (!s || s === 'off') return '未启用';
   if (s === 'primary') return '主库';
@@ -138,8 +143,8 @@ function syncStateLabel(n?: HaNode): string {
   return s;
 }
 function syncLagText(n?: HaNode): string {
-  if (n && n.online === false) return '—';
-  if (!n?.syncState || n.syncState === 'off') return '—';
+  if (!n || n.online === false || n.dbRunning === false || !nodeDeployed(n)) return '-';
+  if (!n.syncState || n.syncState === 'off') return '-';
   if (n.syncState === 'error') return '异常';
   if (n.syncState === 'init') return '初始化中';
   if (n.syncState === 'primary') return '0 s';
@@ -245,7 +250,7 @@ function genPassword(len = 16) {
 }
 function accountDbLabel(a: ClusterAccount) {
   if (a.builtIn) return '全部数据库';
-  return (a.databases ?? []).join('、') || '—';
+  return (a.databases ?? []).join('、') || '-';
 }
 async function loadAccounts() {
   accountsLoading.value = true;
@@ -397,7 +402,7 @@ async function deleteAccount() {
 const phaseText = computed(() => {
   const p = state.cluster?.phase ?? '';
   const map: Record<string, string> = { unpaired: '未配对', paired: '已配对', operational: '运行中' };
-  return map[p] ?? (p || '—');
+  return map[p] ?? (p || '-');
 });
 
 function osDisplay(os?: string, n?: HaNode): string {
@@ -532,6 +537,8 @@ async function refresh(showLoading = true) {
       if (sn) {
         n.dbRunning = sn.dbRunning ?? true;
         n.mssqlDeployed = sn.mssqlDeployed ?? n.mssqlDeployed;
+        if (sn.mssql?.length) n.mssql = sn.mssql;
+        n.mssqlDeployed = nodeDeployed(n);
         n.phase = sn.phase ?? n.phase;
         if (sn.os) n.os = sn.os;
         if (sn.role) n.role = sn.role;
@@ -996,7 +1003,7 @@ function instanceRole(inst: DbInstance): string {
   return n?.role || 'secondary';
 }
 /** 已登记实例：即使 agent 离线/实例已不在也要显示，否则残留节点无法移除 */
-function registeredInstances(node: HaNode | null): DbInstance[] {
+function registeredInstances(node: HaNode | null): DetailInstance[] {
   if (!node) return [];
   return (state.cluster?.nodes ?? [])
     .filter((n) => n.ip === node.ip)
@@ -1013,15 +1020,33 @@ function registeredInstances(node: HaNode | null): DbInstance[] {
         running: n.dbRunning !== false,
         joined: true,
         selectable: false,
-      } as DbInstance;
+      } as DetailInstance;
     })
     .filter((x) => x.hostPort > 0);
 }
-function mergeDetailInstances(discovered: DbInstance[]): DbInstance[] {
+function instanceDisplayName(inst: DetailInstance): string {
+  if (inst.missing) return '不存在';
+  const name = (inst.name || '').trim();
+  if (name) return name;
+  const key = (inst.instanceKey || '').trim();
+  if (key) {
+    const parts = key.split(':');
+    if (parts[0] === 'native' && parts[1] && parts[1] !== 'default') return parts[1];
+    return key;
+  }
+  return '-';
+}
+function mergeDetailInstances(discovered: DbInstance[], checked = false): DetailInstance[] {
   const node = selectedNode.value;
-  const registered = registeredInstances(node);
-  const seen = new Set(registered.map((x) => `${x.ip}:${x.hostPort}`));
-  return [...registered, ...discovered.filter((x) => !seen.has(`${x.ip}:${x.hostPort}`))];
+  const merged: DetailInstance[] = discovered.map((x) => ({ ...x }));
+  const seen = new Set(discovered.map((x) => `${x.ip}:${x.hostPort}`));
+  for (const reg of registeredInstances(node)) {
+    const key = `${reg.ip}:${reg.hostPort}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(checked ? { ...reg, name: '不存在', missing: true } : reg);
+  }
+  return merged.sort((a, b) => a.hostPort - b.hostPort);
 }
 async function loadDetailInstances() {
   const node = selectedNode.value;
@@ -1034,7 +1059,7 @@ async function loadDetailInstances() {
       const info = await api.info().catch(() => null);
       detailAgentInfo.value = info;
       const r = await api.dbInstances();
-      detailInstances.value = mergeDetailInstances(r.instances ?? []);
+      detailInstances.value = mergeDetailInstances(r.instances ?? [], true);
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -1128,7 +1153,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
            </div>
           <div style="display:flex;gap:8px">
             <t-button theme="primary" @click="openJoin">加入节点</t-button>
-            <t-button v-if="!isDraft && state.cluster?.phase !== 'operational' && (state.cluster?.nodes ?? []).every(n => n.mssqlDeployed && n.dbRunning !== false)" theme="success" :loading="busy" @click="startCluster">启动集群</t-button>
+            <t-button v-if="!isDraft && state.cluster?.phase !== 'operational' && (state.cluster?.nodes ?? []).every(n => nodeDeployed(n) && n.dbRunning !== false)" theme="success" :loading="busy" @click="startCluster">启动集群</t-button>
             <t-button v-if="!isDraft && state.cluster?.phase === 'operational'" variant="outline" theme="danger" :loading="busy" @click="stopCluster">停止集群</t-button>
             <t-button variant="outline" @click="navigate('select')">切换集群</t-button>
           </div>
@@ -1145,7 +1170,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
         </div>
         <div style="font-size:12.5px;color:#666;margin-top:8px;display:flex;gap:18px;flex-wrap:wrap;align-items:center">
           <span>同步库：{{ (state.cluster?.sync?.databases ?? []).join('、') || state.cluster?.sync?.db || '未设置' }}</span>
-          <span v-if="!state.cluster?.sync?.isPrimary">延迟：{{ state.cluster?.sync?.running ? `${state.cluster?.sync?.lagSec ?? 0} s` : '—' }}</span>
+          <span v-if="!state.cluster?.sync?.isPrimary">延迟：{{ state.cluster?.sync?.running ? `${state.cluster?.sync?.lagSec ?? 0} s` : '-' }}</span>
           <span v-if="state.cluster?.sync?.lastFile">最近文件：{{ state.cluster?.sync?.lastFile }}</span>
           <span v-if="state.cluster?.sync?.lastError" style="color:#e34d59">错误：{{ state.cluster?.sync?.lastError }}</span>
           <span v-if="!state.cluster?.sync?.db" style="color:#8a94a6">点「配置同步」选库并启动，从节点自动拉取日志并按序恢复（只读可查）。</span>
@@ -1157,7 +1182,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
           <t-button size="small" variant="outline" theme="primary" :disabled="isDraft" @click="openAccounts">账号管理</t-button>
           <template v-if="!isDraft">
             <t-button shape="circle" variant="text" theme="primary" size="small" :loading="refreshing" @click="doRefresh" title="刷新节点状态"><template #icon><RefreshIcon /></template></t-button>
-            <t-button size="small" variant="outline" :disabled="!selectedNode || selectedNode?.role==='primary' || !selectedNode?.mssqlDeployed || state.cluster?.phase!=='operational'" @click="selectedNode && failover(selectedNode.id)">切换为主</t-button>
+            <t-button size="small" variant="outline" :disabled="!selectedNode || selectedNode?.role==='primary' || !nodeDeployed(selectedNode) || state.cluster?.phase!=='operational'" @click="selectedNode && failover(selectedNode.id)">切换为主</t-button>
             <t-button size="small" variant="outline" :disabled="!selectedNode" @click="openNodeDetail">节点详情</t-button>
           </template>
         </div>
@@ -1340,7 +1365,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
         </template>
         <template v-else-if="resetForm.kind === 'ha_admin'">
           <div>当前密码：
-            <span style="font-family:monospace;margin-left:4px">{{ showAdminPw ? (adminCurrentPw || '—') : '••••••••••••' }}</span>
+            <span style="font-family:monospace;margin-left:4px">{{ showAdminPw ? (adminCurrentPw || '-') : '••••••••••••' }}</span>
             <t-button v-if="showAdminPw" variant="text" size="small" style="margin-left:6px" @click="copyAdminPw">复制</t-button>
             <t-button variant="text" size="small" :style="showAdminPw ? '' : 'margin-left:6px'" @click="showAdminPw = !showAdminPw">{{ showAdminPw ? '隐藏' : '查看密码' }}</t-button>
           </div>
@@ -1380,21 +1405,21 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
         <div><b>Agent端口：</b>{{ selectedNode.agentPort || detailAgentInfo?.port || 18630 }}</div>
         <div v-if="selectedNode.deviceId"><b>设备ID：</b>{{ selectedNode.deviceId }}</div>
         <div v-if="selectedNode.instanceKey"><b>实例Key：</b>{{ selectedNode.instanceKey }}</div>
-        <div><b>Agent版本：</b>{{ detailAgentInfo?.version || selectedNode.agentVersion || '—' }}</div>
-        <div><b>系统：</b>{{ selectedNode.os || '—' }}</div>
+        <div><b>Agent版本：</b>{{ detailAgentInfo?.version || selectedNode.agentVersion || '-' }}</div>
+        <div><b>系统：</b>{{ selectedNode.os || '-' }}</div>
         <div><b>状态：</b>{{ healthText[health(selectedNode)] }}</div>
         <div><b>数据库运行：</b>{{ selectedNode.dbRunning === false ? '否' : '是' }}</div>
-        <div><b>Ha用户已验证：</b>{{ selectedNode.mssqlDeployed ? '是' : '否' }}</div>
+        <div><b>Ha用户已验证：</b>{{ nodeDeployed(selectedNode) ? '是' : '否' }}</div>
         <div v-if="selectedNode.mssqlCheckedAt"><b>最近验证：</b>{{ selectedNode.mssqlCheckedAt }}</div>
         <div><b>MSSQL验证：</b>
-          <span v-if="!selectedNode.mssqlDeployed" style="color:#bbb">{{ selectedNode.mssql?.length ? '待复验' : '未验证' }}</span>
-          <span v-for="c in selectedNode.mssqlDeployed ? (selectedNode.mssql ?? []) : []" :key="c.port" :title="c.ok ? (`${c.login || 'sa'} ` + (c.container || '') + ' ' + (c.version || '')) : c.message" :style="{ color: c.ok ? '#00a870' : '#e34d59', marginRight: '8px' }">{{ c.port }}{{ c.ok ? '✓' : '✗' }}</span>
+          <span v-if="!nodeDeployed(selectedNode)" style="color:#bbb">{{ selectedNode.mssql?.length ? '待复验' : '未验证' }}</span>
+          <span v-for="c in nodeDeployed(selectedNode) ? (selectedNode.mssql ?? []) : []" :key="c.port" :title="c.ok ? (`${c.login || 'sa'} ` + (c.container || '') + ' ' + (c.version || '')) : c.message" :style="{ color: c.ok ? '#00a870' : '#e34d59', marginRight: '8px' }">{{ c.port }}{{ c.ok ? '✓' : '✗' }}</span>
         </div>
         <div><b>延迟：</b>{{ syncLagText(selectedNode) }}</div>
         <div><b>同步通道：</b>{{ syncChannelLabel(selectedNode.syncChannel) }}</div>
-        <div><b>同步库：</b>{{ selectedNode.syncDb || '—' }}</div>
+        <div><b>同步库：</b>{{ selectedNode.syncDb || '-' }}</div>
         <div><b>同步状态：</b>{{ syncStateLabel(selectedNode) }}</div>
-        <div style="grid-column:1/-1"><b>MSSQL版本：</b>{{ selectedNode.mssqlVersion || '—' }}</div>
+        <div style="grid-column:1/-1"><b>MSSQL版本：</b>{{ selectedNode.mssqlVersion || '-' }}</div>
         <div style="margin-top:8px;grid-column:1/-1;border-top:1px solid #eef0f4;padding-top:8px">
           <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
             <b>数据库实例</b>
@@ -1411,7 +1436,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
             <template #ip="{ row }">{{ row.ip }}</template>
             <template #role="{ row }">{{ roleLabel(instanceRole(row)) }}</template>
             <template #system="{ row }">{{ osLabel(row.kind, selectedNode?.os) }}</template>
-            <template #name="{ row }">{{ row.name }}</template>
+            <template #name="{ row }">{{ instanceDisplayName(row) }}</template>
             <template #op="{ row }">
               <t-tag v-if="isOtherCluster(row)" size="small" theme="warning" variant="outline" :title="row.ownerClusterName || row.ownerClusterId">{{ row.ownerClusterName ? `${row.ownerClusterName}` : '其他集群' }}</t-tag>
               <t-button v-else-if="isJoinedInstance(row)" size="small" variant="outline" theme="danger" :disabled="busy" @click="askRemoveInstance(row)">移除</t-button>

@@ -312,8 +312,8 @@ onUnmounted(() => { void api.downloadCancelAll().catch(() => {}); });
           <div class="tab-pane-body">
             <div class="pane-scroll">
               <t-table :data="pagedRows" :columns="cols" row-key="_key" size="small" :loading="loading">
-                <template #db="{ row }">{{ row.db || '—' }}</template>
-                <template #mtime="{ row }">{{ row.mtime || '—' }}</template>
+                <template #db="{ row }">{{ row.db || '-' }}</template>
+                <template #mtime="{ row }">{{ row.mtime || '-' }}</template>
                 <template #kind="{ row }">
                   <t-tag size="small" variant="outline" :theme="row.kind==='FULL' ? 'primary' : 'default'">{{ row.kind === 'LOG' ? 'Log' : row.kind === 'FULL' ? 'Full' : row.kind }}</t-tag>
                   <t-tag v-if="row.protected" size="small" variant="outline" theme="success" style="margin-left:4px">受保护</t-tag>

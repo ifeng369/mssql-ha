@@ -130,7 +130,7 @@ onUnmounted(() => {
     <t-loading class="logs-wrap" :loading="loadingLogs" size="small">
     <div class="logs-body">
       <div v-for="(l, i) in logs" :key="`${page}-${i}`" :class="rowClass(l)">
-        <span class="t">{{ l.time || '—' }}</span>
+        <span class="t">{{ l.time || '-' }}</span>
         <span class="cat">{{ categoryLabel(l.category) }}</span>
         <span class="lv">{{ levelLabel(l.level) }}</span>
         <span class="msg">{{ l.message }}</span>

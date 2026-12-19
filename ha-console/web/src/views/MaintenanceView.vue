@@ -40,7 +40,7 @@ const cols = [
   { colKey: 'op', title: '操作', width: 270 },
 ];
 function fmtDuration(ms: number) {
-  if (!ms) return '—';
+  if (!ms) return '-';
   if (ms < 1000) return `${ms} ms`;
   return `${(ms / 1000).toFixed(1)} s`;
 }
@@ -199,7 +199,7 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); });
                 <template #enabled="{ row }">
                   <t-tag size="small" variant="outline" :theme="row.enabled !== false ? 'success' : 'default'">{{ row.enabled !== false ? '启用' : '停用' }}</t-tag>
                 </template>
-                <template #lastRunAt="{ row }">{{ row.lastRunAt || '—' }}</template>
+                <template #lastRunAt="{ row }">{{ row.lastRunAt || '-' }}</template>
                 <template #lastStatus="{ row }">
                   <t-tag size="small" variant="outline" :theme="statusTheme(row.lastStatus)" :title="row.lastResult || ''">{{ statusLabel(row.lastStatus) }}</t-tag>
                   <span v-if="row.lastDurationMs" class="muted" style="font-size:11px"> {{ fmtDuration(row.lastDurationMs) }}</span>
@@ -232,7 +232,7 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); });
                     <td>{{ h.startedAt }}</td>
                     <td>{{ h.planName }}</td>
                     <td>{{ kindLabels[h.kind] || h.kind }}</td>
-                    <td>{{ h.db || '—' }}</td>
+                    <td>{{ h.db || '-' }}</td>
                     <td>{{ h.trigger === 'manual' ? '手动' : '定时' }}</td>
                     <td>{{ fmtDuration(h.durationMs) }}</td>
                     <td :style="{ color: h.ok ? '#00875a' : '#d54941' }">{{ h.ok ? '成功' : '失败' }}</td>

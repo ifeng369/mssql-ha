@@ -132,6 +132,10 @@ impl AppState {
             .unwrap_or_default();
         // 去重：按 ip+端口，保留版本最高/在线记录
         dedup_nodes(&mut nodes);
+        for n in nodes.iter_mut() {
+            let alive = n.db_running;
+            sync_mssql_alive(n, alive);
+        }
         if nodes.is_empty() {
             nodes.push(HaNode {
                 id: "n1".into(),
@@ -701,8 +705,7 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                 n.online = true;
             }
             if let Some(n) = c.nodes.first_mut() {
-                n.db_running = alive;
-                if !alive { n.mssql_deployed = false; }
+                sync_mssql_alive(n, alive);
                 n.online = true;
             }
             for (ip, v, elapsed) in &results {
@@ -750,6 +753,9 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                                 if let Some(mc) = pn.get("mssqlCheckedAt").and_then(|x| x.as_str()) { if !mc.is_empty() { node.mssql_checked_at = mc.to_string(); } }
                                 if let Ok(checks) = serde_json::from_value::<Vec<MssqlCheck>>(pn.get("mssql").cloned().unwrap_or(Value::Null)) {
                                     if !checks.is_empty() { node.mssql = checks; }
+                                }
+                                if node.db_running && !node.mssql_deployed && node.mssql.iter().any(|c| c.ok) {
+                                    node.mssql_deployed = true;
                                 }
                                 if let Some(d) = pn.get("deviceId").and_then(|x| x.as_str()) { if !d.is_empty() { node.device_id = d.to_string(); } }
                                 if let Some(k) = pn.get("instanceKey").and_then(|x| x.as_str()) { if !k.is_empty() { node.instance_key = k.to_string(); } }
@@ -1173,6 +1179,16 @@ fn node_port(n: &HaNode) -> u16 {
     (ok.or_else(|| n.mssql.first())).map(|c| c.port).unwrap_or(0)
 }
 
+/// 数据库恢复在线时，若已有成功的 MSSQL 验证记录，恢复 mssql_deployed，避免一直停在“未就绪”。
+fn sync_mssql_alive(n: &mut HaNode, alive: bool) {
+    n.db_running = alive;
+    if !alive {
+        n.mssql_deployed = false;
+    } else if !n.mssql_deployed && n.mssql.iter().any(|c| c.ok) {
+        n.mssql_deployed = true;
+    }
+}
+
 fn parse_host_port(s: &str) -> (String, u16) {
     let s = s.trim();
     // [v6]:port
@@ -1506,26 +1522,25 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                     }
                 }
                 if let Some(n) = c.nodes.first_mut() {
-                    n.db_running = alive;
+                    sync_mssql_alive(n, alive);
                     n.online = true;
-                    if !alive { n.mssql_deployed = false; }
                 }
                 for (i, ok) in alive_map.iter() {
                     if let Some(n) = c.nodes.get_mut(*i) {
-                        n.db_running = *ok;
+                        sync_mssql_alive(n, *ok);
                         n.online = true;
-                        if !*ok { n.mssql_deployed = false; }
                     }
                 }
                 // 本机同步状态写进对应主实例节点
                 for (idx, p) in local_idx_ports.iter() {
                     let sp = if *p > 0 { *p } else { main_port };
                     let sync_state = crate::sync::current_at(st, Some(sp)).await;
+                    let db_alive_here = alive_map.get(idx).copied().unwrap_or(false);
                     if let Some(n) = c.nodes.get_mut(*idx) {
                         n.sync_db = if sync_state.databases.is_empty() { sync_state.db.clone() } else { sync_state.databases.join(",") };
                         n.sync_channel = sync_state.channel.clone();
-                        n.sync_lag_sec = sync_state.lag_sec;
-                        n.sync_state = if !sync_state.running {
+                        n.sync_lag_sec = if db_alive_here { sync_state.lag_sec } else { 0 };
+                        n.sync_state = if !db_alive_here || !sync_state.running {
                             "off".into()
                         } else if !sync_state.last_error.is_empty() {
                             "error".into()

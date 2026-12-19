@@ -159,11 +159,9 @@ async function doCheck(auto = false) {
 
 onMounted(() => {
   void refreshClusterStatus();
-  void doCheck(true);
 });
 onActivated(() => {
   void refreshClusterStatus();
-  void doCheck(true);
 });
 
 async function updateConsoleNow(a: UpdateAsset) {
