@@ -2451,9 +2451,16 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             } else {
                 c.nodes.iter().position(|n| n.ip == ip)
             };
-            let Some(i) = idx else { return Err(format!("节点 {} 不存在", ip)); };
+            // 幂等：节点已被该 agent 删除（例如上一次多节点移除部分成功后重试）视为成功
+            let Some(i) = idx else {
+                let cur = c.clone();
+                drop(c);
+                return Ok(json!(cur));
+            };
             let removed = c.nodes[i].clone();
-            let local_primary = removed.ip == self_ip && (i == 0 || removed.id == "n1" || removed.is_leader);
+            // 只保护当前真正的主节点；不能用 id=="n1" 或下标判断，多实例/历史 id 会把从节点误判成本节点
+            let local_primary = removed.ip == self_ip
+                && (removed.is_leader || removed.role == Role::Primary || c.leader_id.as_deref() == Some(removed.id.as_str()));
             if local_primary {
                 return Err("不能移除本节点".into());
             }

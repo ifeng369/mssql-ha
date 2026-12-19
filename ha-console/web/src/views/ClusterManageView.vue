@@ -1131,12 +1131,13 @@ async function removeNode() {
       : null;
   if (!node || busy.value) return;
   // 需要通知集群内所有节点各自的 agent 删除该实例，而不是只发给被移除实例所在的 agent
+  // 只发给真实节点 agent，不能把控制台当前选中的 VIP/别名再追加进来：
+  // VIP 会转发到某个已通知过的节点，重复并行调用会得到“节点不存在”。
   const targets = [...new Set(
     (state.cluster?.nodes ?? [])
       .filter((n) => n?.ip && n.online !== false)
       .map((n) => nodeTarget(n)),
   )];
-  if (selfRaw.value && !targets.includes(selfRaw.value)) targets.push(selfRaw.value);
   if (!targets.length) {
     MessagePlugin.warning('当前没有可连接的节点 agent，无法移除实例');
     return;
@@ -1153,7 +1154,10 @@ async function removeNode() {
         await api.removeNodeAt(target, node.ip, node.port || undefined);
         return { target, ok: true as const };
       } catch (e) {
-        return { target, ok: false as const, error: e instanceof Error ? e.message : String(e) };
+        const msg = e instanceof Error ? e.message : String(e);
+        // 节点已被该 agent 删除（例如上次跨节点移除部分成功后重试）属于幂等成功
+        if (msg.includes('不存在')) return { target, ok: true as const, already: true };
+        return { target, ok: false as const, error: msg };
       }
     }));
     const failed = results.filter((r) => !r.ok);
