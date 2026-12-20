@@ -93,6 +93,15 @@ const agentNeedsUpdate = computed(() => {
   return nodes.value.some((n) => n.online && needUpdate(n));
 });
 const hasAnyUpdate = computed(() => consoleNeedsUpdate.value || agentNeedsUpdate.value);
+function systemLabel(n: HaNode): string {
+  const o = (n.os || '').toLowerCase();
+  if (o.includes('win')) return 'Windows';
+  if (o.includes('linux')) return 'Linux';
+  if (o.includes('podman')) return 'Podman';
+  if (o.includes('docker')) return 'Docker';
+  if (n.mssql?.some((c) => c.container)) return 'Podman';
+  return n.os || '-';
+}
 const agentCurrentVersion = computed(() => {
   const versions = [...new Set(nodes.value.filter((n) => n.online && n.agentVersion).map((n) => n.agentVersion))].sort(verCmp);
   if (versions.length) return versions.map((v) => `v${v}`).join(' / ');
@@ -191,12 +200,14 @@ onActivated(() => {
         <div class="agent-row agent-head">
           <span>节点IP</span>
           <span>主机</span>
+          <span>系统</span>
           <span>版本</span>
           <span>状态</span>
         </div>
         <div v-for="n in nodes" :key="n.ip" class="agent-row">
           <span>{{ n.ip || '-' }}</span>
           <span>{{ n.hostname || '-' }}</span>
+          <span>{{ systemLabel(n) }}</span>
           <span>{{ n.agentVersion ? 'v' + n.agentVersion : '-' }}</span>
           <span :class="n.online ? 'agent-online' : 'agent-offline'">{{ n.online ? '在线' : '离线' }}</span>
         </div>
@@ -291,7 +302,7 @@ onActivated(() => {
 }
 .agent-row {
   display: grid;
-  grid-template-columns: 1.3fr 1.5fr 0.8fr 0.6fr;
+  grid-template-columns: 1.2fr 1.4fr 0.7fr 0.7fr 0.55fr;
   gap: 8px;
   align-items: center;
   padding: 8px 4px;
