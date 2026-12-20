@@ -142,7 +142,9 @@ jobs:
             latest.json
 
   agent-linux:
-    runs-on: ubuntu-latest
+    # 与 Ubuntu 22.04 节点（glibc 2.35）保持兼容，避免 ubuntu-latest 升级到 24.04 后
+    # 产出的 Linux Agent 要求 GLIBC_2.38/2.39 无法在旧发行版启动
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
 

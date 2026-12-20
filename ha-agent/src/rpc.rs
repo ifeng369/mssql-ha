@@ -1881,8 +1881,15 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                     role: Role::Primary, lag_ms: 0, online: true, is_leader: true,
                     ..Default::default()
                 });
-                let client = crate::security::https_builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
-                let resp = client.post(&url).json(&json!({
+                // 加入一个新节点时本机还没有对方的 TLS pin，需要允许首次连接临时 TOFU；
+                // 只有 cluster.accept 成功后提交 pin，失败则丢弃，避免新节点（尤其经 FRP/NAT 映射）被误报“无法连接”。
+                let pin_state = st.pin_state.clone();
+                let client = crate::security::https_client_builder_with_state(
+                    &st.data_dir,
+                    pin_state.clone(),
+                    true,
+                ).timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+                let resp = match client.post(&url).json(&json!({
                     "method": "cluster.accept",
                     "params": {
                         "clusterId": self_c.cluster_id,
@@ -1906,9 +1913,25 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                         "saPassword": sa_pass,
                         "dbPort": db_port,
                     }
-                })).send().await.map_err(|_| format!("无法连接节点 {}", ip))?;
-                let v: Value = resp.json().await.map_err(|_| format!("无法连接节点 {}", ip))?;
-                if let Some(err) = v.get("error") { return Err(err.as_str().unwrap_or("join failed").to_string()); }
+                })).send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        crate::security::discard_pending_pins(&pin_state);
+                        return Err(format!("无法连接节点 {}：{}", ip, e));
+                    }
+                };
+                let v: Value = match resp.json().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::security::discard_pending_pins(&pin_state);
+                        return Err(format!("读取节点 {} 响应失败：{}", ip, e));
+                    }
+                };
+                if let Some(err) = v.get("error") {
+                    crate::security::discard_pending_pins(&pin_state);
+                    return Err(err.as_str().unwrap_or("join failed").to_string());
+                }
+                crate::security::commit_pending_pins(&pin_state)?;
                 // sync meta/plan
                 if let Some(cid) = v.get("clusterId").and_then(|x| x.as_str()) { 
                     let mut m = load_meta(st);
@@ -2116,6 +2139,31 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             persist_nodes(st).await;
             let _ = st.push_log("info", "node", format!("节点已加入集群：{} 实例端口 {}（{}）", local_ip(), port, ikey)).await;
             let c = st.cluster.read().await.clone();
+            // 新节点需要主动连接现有集群节点做日志同步/状态同步，后台首次探测各 peer 并提交它们的 TLS pin；
+            // 不阻塞加入响应，某个 peer 暂时不可达时后续后台 RPC 仍会继续尝试。
+            {
+                let st_bg = st.clone();
+                let peers: Vec<(String, u16)> = c.nodes.iter()
+                    .filter(|n| !n.ip.is_empty() && n.ip != local_ip())
+                    .map(|n| (n.ip.clone(), n.agent_port.max(18630)))
+                    .collect();
+                tokio::spawn(async move {
+                    for (ip, port) in peers {
+                        let url = format!("https://{}:{}/rpc", ip, port);
+                        let ps = st_bg.pin_state.clone();
+                        let Ok(client) = crate::security::https_client_builder_with_state(&st_bg.data_dir, ps.clone(), true)
+                            .timeout(Duration::from_secs(5)).build() else { continue; };
+                        let ok = client.post(&url)
+                            .json(&json!({"method":"cluster.status","params":{}}))
+                            .send().await.is_ok();
+                        if ok {
+                            let _ = crate::security::commit_pending_pins(&ps);
+                        } else {
+                            crate::security::discard_pending_pins(&ps);
+                        }
+                    }
+                });
+            }
             let all_nodes = c.nodes.clone();
             let me = all_nodes.iter().find(|n| n.ip == local_ip() && (n.instance_key == ikey || node_port(n) == port)).cloned()
                 .or_else(|| all_nodes.iter().find(|n| n.ip == local_ip()).cloned());
