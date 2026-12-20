@@ -127,6 +127,13 @@ function pick(b: ClusterBrief) {
   });
 }
 
+/** 集群卡片唯一进入入口：需要密码先进入密码页，免密集群直接认证进入 */
+async function enterBrief(b: ClusterBrief) {
+  if (busy.value) return;
+  if (b.hasPassword) { pick(b); return; }
+  await quickConnectBrief(b);
+}
+
 async function doEnter() {
   if (busy.value) return;
   const t = target.value;
@@ -267,12 +274,12 @@ onMounted(() => { void scanVip(); });
             </div>
           </div>
           <div v-for="b in found" :key="briefKey(b)" class="cluster-wrap">
-            <div class="cluster-item" @click="pick(b)">
+            <div class="cluster-item" @click="enterBrief(b)">
               <ServerIcon class="ci-icon" />
               <div class="ci-main">
                 <div class="ci-name">{{ b.clusterName || '未命名集群' }}
                   <t-tag size="small" :theme="isVipBrief(b) ? 'success' : 'default'" style="margin-left:6px">{{ isVipBrief(b) ? '集群 VIP' : '节点' }}</t-tag>
-                  <t-tag v-if="b.isSelf" size="small" theme="primary" style="margin-left:6px">本机</t-tag>
+                  <t-tag v-if="b.isSelf && !isVipBrief(b)" size="small" theme="primary" style="margin-left:6px">本机</t-tag>
                 </div>
                 <div class="ci-meta">
                   {{ b.nodeCount }} 节点 · {{ targetAddr(b) }}
@@ -280,7 +287,6 @@ onMounted(() => { void scanVip(); });
               </div>
               <LockOnIcon v-if="b.hasPassword" class="ci-lock" />
               <span v-else class="ci-free">免密进入</span>
-              <t-button variant="outline" size="small" :loading="busy" @click.stop="quickConnectBrief(b)">快连</t-button>
               <t-button variant="text" size="small" @click.stop="dropKnown(b.ip); found = found.filter((x) => x !== b)">移除</t-button>
             </div>
           </div>

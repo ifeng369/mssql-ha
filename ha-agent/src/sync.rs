@@ -242,8 +242,12 @@ pub(crate) async fn paths(st: &Arc<AppState>, port: u16, db: &str, name: &str) -
             .map(|s| s.lines().last().unwrap_or("").trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| dir.display().to_string());
+        #[cfg(unix)]
+        let mut linux_owner_base: Option<PathBuf> = None;
         let sql_path = if base.starts_with('/') {
             // Linux 容器内的 Unix 路径不能被 Windows PathBuf 拼成反斜杠
+            #[cfg(unix)]
+            { linux_owner_base = Some(PathBuf::from(base.trim_end_matches('/'))); }
             PathBuf::from(format!("{}/hasync/p{}/{}/{}", base.trim_end_matches('/'), port, db, name))
         } else if base == dir.display().to_string() {
             // SQL 查询失败回落宿主目录时，不再重复追加 hasync/p{port}/{db}
@@ -253,6 +257,19 @@ pub(crate) async fn paths(st: &Arc<AppState>, port: u16, db: &str, name: &str) -
         };
         if let Some(p) = sql_path.parent() {
             std::fs::create_dir_all(p).map_err(|e| format!("创建 SQL 备份目录失败：{}", e))?;
+            // Linux 原生 SQL Server 以 mssql 用户运行，agent 以 root 创建的 hasync 目录若保持
+            // root:root 755，RESTORE LOG ... WITH STANDBY 写 undo_*.bak 会报 Access denied (5)。
+            // 目录归属对齐到实例默认备份目录的属主，保证 SQL 能写 undo 文件。
+            #[cfg(unix)]
+            if let Some(owner) = linux_owner_base.as_deref() {
+                if let Ok(meta) = std::fs::metadata(owner) {
+                    use std::os::unix::ffi::OsStrExt;
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(cpath) = std::ffi::CString::new(p.as_os_str().as_bytes()) {
+                        unsafe { libc::chown(cpath.as_ptr(), meta.uid(), meta.gid()); }
+                    }
+                }
+            }
         }
         Ok(Paths { host: dir.join(name), sql: sql_path.display().to_string(), container: false })
     }

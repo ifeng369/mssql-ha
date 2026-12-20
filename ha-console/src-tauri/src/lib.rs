@@ -1013,6 +1013,8 @@ async fn scan_clusters() -> Result<Value, String> {
         nb["vip"] = Value::String(vip.clone());
         nb["vipRw"] = Value::String(vip);
         nb["agentPort"] = serde_json::json!(18630);
+        // VIP 是集群入口，不是某台节点，不能继承源节点的“本机”标记
+        nb["isSelf"] = Value::Bool(false);
         vip_briefs.push(nb);
     }
     let mut all = out;

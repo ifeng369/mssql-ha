@@ -583,9 +583,52 @@ fn should_promote(
     candidates.first().copied() == Some(self_ip)
 }
 
+static PEER_PIN_BOOTSTRAP_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+/// 为集群成员补齐 TLS 公钥 pin：已存在会正常校验，首次连接允许 TOFU 临时记录，
+/// 握手成功后提交。用于节点间互信缺失（升级/新增节点/历史成员）导致的误判离线。
+async fn bootstrap_peer_pins(st: &Arc<AppState>, nodes: Vec<HaNode>) {
+    let lock = PEER_PIN_BOOTSTRAP_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+    let me = local_ip();
+    let mut seen = std::collections::HashSet::new();
+    for n in nodes {
+        if n.ip.is_empty() { continue; }
+        let (host, parsed_port) = parse_host_port(&n.ip);
+        if host == me || host == "127.0.0.1" || host == "localhost" { continue; }
+        let port = if parsed_port != 18630 { parsed_port } else if n.agent_port > 0 { n.agent_port } else { 18630 };
+        if !seen.insert(format!("{}:{}", host, port)) { continue; }
+        let url = format!("https://{}:{}/rpc", host, port);
+        let ps = st.pin_state.clone();
+        let Ok(client) = crate::security::https_client_builder_with_state(&st.data_dir, ps.clone(), true)
+            .timeout(Duration::from_secs(5)).build() else { continue; };
+        let ok = client.post(&url)
+            .json(&json!({"method":"cluster.status","params":{}}))
+            .send().await.is_ok();
+        if ok {
+            let _ = crate::security::commit_pending_pins(&ps);
+        } else {
+            crate::security::discard_pending_pins(&ps);
+        }
+    }
+}
+
+fn spawn_peer_pin_bootstrap(st: &Arc<AppState>, nodes: Vec<HaNode>) {
+    if nodes.is_empty() { return; }
+    let st2 = st.clone();
+    tokio::spawn(async move { bootstrap_peer_pins(&st2, nodes).await; });
+}
+
 /// 只会话内存里缓存，容器内执行 SQL 的路径
 pub async fn spawn_peer_watch(st: Arc<AppState>) {
-    let client = crate::security::https_builder().timeout(Duration::from_secs(5)).build().unwrap();
+    // 与 bootstrap 共用同一 PinState：补齐 pin 后无需重建 client，后台探测立即生效
+    let client = crate::security::https_client_builder_with_state(
+        &st.data_dir,
+        st.pin_state.clone(),
+        false,
+    ).timeout(Duration::from_secs(5)).build().unwrap_or_default();
+    let startup_nodes = { let c = st.cluster.read().await; c.nodes.clone() };
+    spawn_peer_pin_bootstrap(&st, startup_nodes);
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut misses: HashMap<String, u32> = HashMap::new();
@@ -824,6 +867,32 @@ pub async fn spawn_peer_watch(st: Arc<AppState>) {
                 let leader_port = lnode.map(|n| node_json_port(n)).unwrap_or(0);
                 if pterm > c.term && !leader_ip.is_empty() {
                     adopt = Some((leader_ip, leader_port, pterm));
+                }
+            }
+            // 本节点因 quorum 保护被降为 paired 后，若多数派恢复且对端仍一致认可某个
+            // operational leader（含本节点自己），按同任期/更高任期收敛回去，避免永久停在“初始化中”。
+            if adopt.is_none() && c.phase != Phase::Operational && has_quorum(&c.nodes, &reachable) {
+                let mut best: Option<(u64, String, u16)> = None;
+                for (_ip, v, _) in &results {
+                    let Some(val) = v else { continue };
+                    if val.get("phase").and_then(|x| x.as_str()) != Some("operational") { continue; }
+                    let pterm = val.get("term").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let pleader_id = val.get("leaderId").and_then(|x| x.as_str()).unwrap_or("");
+                    let peer_nodes = val.get("nodes").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let lnode = peer_nodes.iter()
+                        .find(|n| !pleader_id.is_empty() && n.get("id").and_then(|x| x.as_str()) == Some(pleader_id))
+                        .or_else(|| peer_nodes.iter().find(|n| n.get("isLeader").and_then(|x| x.as_bool()) == Some(true)));
+                    let leader_ip = lnode.and_then(|n| n.get("ip").and_then(|x| x.as_str())).unwrap_or("").to_string();
+                    if leader_ip.is_empty() { continue; }
+                    let leader_port = lnode.map(|n| node_json_port(n)).unwrap_or(0);
+                    if best.as_ref().map(|b| pterm > b.0).unwrap_or(true) {
+                        best = Some((pterm, leader_ip, leader_port));
+                    }
+                }
+                if let Some((pterm, leader_ip, leader_port)) = best {
+                    if pterm >= c.term {
+                        adopt = Some((leader_ip, leader_port, pterm));
+                    }
                 }
             }
         }
@@ -1616,6 +1685,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             }
             persist_nodes(st).await;
             let c = st.cluster.read().await.clone();
+            spawn_peer_pin_bootstrap(st, c.nodes.clone());
             Ok(json!(c))
         }
         "cluster.syncState" => {
@@ -2161,31 +2231,8 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             persist_nodes(st).await;
             let _ = st.push_log("info", "node", format!("节点已加入集群：{} 实例端口 {}（{}）", local_ip(), port, ikey)).await;
             let c = st.cluster.read().await.clone();
-            // 新节点需要主动连接现有集群节点做日志同步/状态同步，后台首次探测各 peer 并提交它们的 TLS pin；
-            // 不阻塞加入响应，某个 peer 暂时不可达时后续后台 RPC 仍会继续尝试。
-            {
-                let st_bg = st.clone();
-                let peers: Vec<(String, u16)> = c.nodes.iter()
-                    .filter(|n| !n.ip.is_empty() && n.ip != local_ip())
-                    .map(|n| (n.ip.clone(), n.agent_port.max(18630)))
-                    .collect();
-                tokio::spawn(async move {
-                    for (ip, port) in peers {
-                        let url = format!("https://{}:{}/rpc", ip, port);
-                        let ps = st_bg.pin_state.clone();
-                        let Ok(client) = crate::security::https_client_builder_with_state(&st_bg.data_dir, ps.clone(), true)
-                            .timeout(Duration::from_secs(5)).build() else { continue; };
-                        let ok = client.post(&url)
-                            .json(&json!({"method":"cluster.status","params":{}}))
-                            .send().await.is_ok();
-                        if ok {
-                            let _ = crate::security::commit_pending_pins(&ps);
-                        } else {
-                            crate::security::discard_pending_pins(&ps);
-                        }
-                    }
-                });
-            }
+            // 新节点需要主动连接现有集群节点做日志同步/状态同步：后台为所有 peer 补齐 TLS pin
+            spawn_peer_pin_bootstrap(st, c.nodes.clone());
             let all_nodes = c.nodes.clone();
             let me = all_nodes.iter().find(|n| n.ip == local_ip() && (n.instance_key == ikey || node_port(n) == port)).cloned()
                 .or_else(|| all_nodes.iter().find(|n| n.ip == local_ip()).cloned());
