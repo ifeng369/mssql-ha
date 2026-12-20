@@ -377,9 +377,28 @@ export async function updateAgents(proxy = '', proxyType = 'prefix') {
   try {
     await refreshClusterStatus();
     const outdated = dedupeNodes().filter((n) => verCmp(latest, n.agentVersion || '0.0.0') > 0);
-    const targets = outdated.filter((n) => n.online);
+    const onlineCandidates = outdated.filter((n) => n.online);
     const offline = outdated.filter((n) => !n.online);
     for (const n of offline) log(`节点 ${n.ip} 当前离线，跳过在线更新`);
+    // 下载前先逐节点直接查自身 app.info：成员表缓存可能落后，若节点实际已是目标版本则跳过，
+    // 避免对相同版本节点重复下载/分发执行。
+    const targets: HaNode[] = [];
+    for (const n of onlineCandidates) {
+      const target = `${n.ip}:${n.agentPort || 18630}`;
+      try {
+        const info = await api.infoAt(target, 3000);
+        const ver = String(info?.version || '').trim();
+        if (ver) {
+          n.agentVersion = ver;
+          markNodeVersion(n.ip, n.agentPort || 18630, ver);
+          if (verCmp(latest, ver) <= 0) {
+            log(`节点 ${target} 已是 v${ver}，跳过更新`);
+            continue;
+          }
+        }
+      } catch { /* 探活失败保留为候选，后续分发阶段处理错误 */ }
+      targets.push(n);
+    }
     if (!targets.length) {
       if (offline.length) MessagePlugin.warning('其余旧版本 agent 当前离线，无法在线更新');
       else MessagePlugin.success('所有在线 agent 节点已是最新版本');
@@ -412,8 +431,14 @@ export async function updateAgents(proxy = '', proxyType = 'prefix') {
       return;
     }
     const targetCount = [...byPlatform.values()].reduce((sum, list) => sum + list.length, 0);
-    run.targets = [...byPlatform.values()].flat().map((n) => `${n.ip}:${n.agentPort || 18630}`);
-    log(`开始更新 agent，目标版本 ${latest}，共 ${targetCount} 个节点，涉及 ${byPlatform.size} 个平台`);
+    const targetNodes = [...byPlatform.values()].flat();
+    run.targets = targetNodes.map((n) => `${n.ip}:${n.agentPort || 18630}`);
+    // 下载前完成更新范围分析：明确节点清单、平台与需要下载的文件
+    const needNodes = targetNodes
+      .map((n) => `${n.ip}:${n.agentPort || 18630}[${nodePlatform(n) || '未知'}]`)
+      .join('、');
+    const needFiles = [...byPlatform.keys()].map((p) => `${p}(agent/updater)`).join('、');
+    log(`更新前分析：目标版本 ${latest}，需更新 ${targetCount} 个节点：${needNodes}；需下载：${needFiles}`);
     persistNow();
     const prepared = new Map<string, PreparedPlatform>();
     for (const [platform, list] of byPlatform) {
