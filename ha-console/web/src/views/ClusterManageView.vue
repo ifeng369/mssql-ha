@@ -1340,7 +1340,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
             <template #op="{ row }">
               <t-tag v-if="isOtherCluster(row)" size="small" theme="warning" variant="outline" :title="row.ownerClusterName || row.ownerClusterId">{{ row.ownerClusterName ? `${row.ownerClusterName}` : '其他集群' }}</t-tag>
               <t-tag v-else-if="isJoinedInstance(row)" size="small" theme="success" variant="outline">已加入</t-tag>
-              <t-button v-else size="small" variant="outline" theme="primary" :disabled="!row.selectable || busy" @click="selectedDbPort = row.hostPort; doJoin()">加入</t-button>
+              <t-button v-else size="small" variant="outline" theme="primary" :loading="busy && selectedDbPort === row.hostPort" :disabled="!row.selectable || busy" @click="selectedDbPort = row.hostPort; doJoin()">加入</t-button>
             </template>
           </t-table>
           <div v-else style="font-size:12.5px;color:#8a94a6;padding:6px 0">
@@ -1351,9 +1351,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer); });
           <t-input v-model="saUser" placeholder="数据库账号（默认 sa）" style="width:170px;flex:none" />
           <t-input v-model="saPass" type="password" placeholder="数据库密码" style="flex:1" />
         </div>
-        <div class="join-foot">
-          <t-button theme="primary" :loading="busy" @click="doJoin">{{ isDraft ? '同步并加入' : '验证并加入' }}</t-button>
-        </div>
+        <div v-if="needSa" class="join-hint" style="margin-top:6px">填写 SA 凭据后，点击上方对应数据库实例的「加入」重新验证并加入。</div>
       </div>
     </t-dialog>
 
