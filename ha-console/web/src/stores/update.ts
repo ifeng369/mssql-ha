@@ -292,7 +292,7 @@ async function waitChunkAccepted(target: string, fileName: string, index: number
  */
 async function pushPackageChunks(
   target: string,
-  ip: string,
+  _ip: string,
   kind: 'agent' | 'updater',
   id: string,
   chunks: string[],
@@ -305,8 +305,6 @@ async function pushPackageChunks(
     const rec = Number(st?.received) || 0;
     if (baseFileName(st?.file) === fileName && st?.phase === 'downloading' && rec > 0 && rec <= total) {
       start = rec;
-      if (start < total) log(`${kind} ${ip} 从第 ${start + 1}/${total} 片继续分发`);
-      else log(`${kind} ${ip} 已收到全部分片（${total}/${total}）`);
     }
   } catch {
     /* 读取状态失败则从头分发 */
@@ -322,10 +320,8 @@ async function pushPackageChunks(
         accepted = true;
       } catch (e) {
         lastErr = e;
-        log(`${kind} ${ip} 第 ${i + 1}/${total} 片分发失败：${e instanceof Error ? e.message : String(e)}，核对节点进度`);
         accepted = await waitChunkAccepted(target, fileName, i, total);
         if (!accepted && attempt < maxAttempts) {
-          log(`${kind} ${ip} 第 ${i + 1}/${total} 片未写入，重试（${attempt}/${maxAttempts - 1}）`);
           await new Promise((resolve) => setTimeout(resolve, attempt * 1200));
         }
       }
@@ -333,7 +329,19 @@ async function pushPackageChunks(
     if (!accepted) {
       throw new Error(`${kind} 包第 ${i + 1}/${total} 片分发失败：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
     }
-    if (i === 0 || (i + 1) % 10 === 0 || i + 1 === total) log(`${kind} ${ip} 包分发 ${i + 1}/${total} 片`);
+  }
+}
+
+/** 单个节点验证成功后立即回填集群视图，下方 Agent 节点表无需等全部节点完成再刷新版本 */
+function markNodeVersion(ip: string, agentPort: number, version: string) {
+  const nodes = state.cluster?.nodes;
+  if (!nodes?.length) return;
+  const port = agentPort || 18630;
+  for (const n of nodes) {
+    if (n.ip === ip && (n.agentPort || 18630) === port) {
+      n.agentVersion = version;
+      n.online = true;
+    }
   }
 }
 
@@ -414,64 +422,64 @@ export async function updateAgents(proxy = '', proxyType = 'prefix') {
         log(`缺少 ${platform} 平台的 agent/updater 更新包，跳过 ${list.length} 个节点`);
         continue;
       }
-      log(`下载 ${platform} 平台的 agent 与 updater 更新包…`);
       const fa = await api.updateFetch(assets.agent.url, safeName(assets.agent.name), assets.agent.sha256, proxy.trim(), proxyType, assets.agent.signature || '');
       const fu = await api.updateFetch(assets.updater.url, safeName(assets.updater.name), assets.updater.sha256, proxy.trim(), proxyType, assets.updater.signature || '');
       const agentChunks = await readAll(fa.file);
       const updaterChunks = await readAll(fu.file);
       prepared.set(platform, { agent: assets.agent, updater: assets.updater, agentChunks, updaterChunks });
-      log(`${platform} 平台更新包就绪（agent ${agentChunks.length} 片，updater ${updaterChunks.length} 片）`);
     }
-    let okCount = 0;
-    let processed = 0;
+    interface UpdateJob { platform: string; node: HaNode; target: string; bundle: PreparedPlatform }
+    const jobs: UpdateJob[] = [];
     for (const [platform, list] of byPlatform) {
       const bundle = prepared.get(platform);
       if (!bundle) continue;
-      for (const n of list) {
-        const target = `${n.ip}:${n.agentPort || 18630}`;
-        processed += 1;
-        try {
-          log(`向节点 ${target} 分发 ${platform} 更新包…（${processed}/${targetCount}）`);
-          await api.setTarget(target);
-          const agentId = pushId(bundle.agent.name, bundle.agent.sha256);
-          const updaterId = pushId(bundle.updater.name, bundle.updater.sha256);
-          await pushPackageChunks(target, n.ip, 'agent', agentId, bundle.agentChunks);
-          const stA = await api.updateStatus(target);
-          await pushPackageChunks(target, n.ip, 'updater', updaterId, bundle.updaterChunks);
-          const stU = await api.updateStatus(target);
-          let applyErr: unknown = null;
-          try {
-            await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256, bundle.agent.signature || '', bundle.updater.signature || '');
-          } catch (e) {
-            // apply 会让被更新进程退出，RPC 连接重置属于预期，最终以重启后的版本为准
-            applyErr = e;
-          }
-          let reached = false;
-          for (let attempt = 0; attempt < 60; attempt++) {
-            await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1200 : 1000));
-            try {
-              const info = await api.info();
-              if (String(info?.version || '') === latest) {
-                reached = true;
-                break;
-              }
-            } catch { /* agent 重启中，继续等待 */ }
-          }
-          if (!reached) {
-            throw new Error(applyErr ? (applyErr instanceof Error ? applyErr.message : String(applyErr)) : `节点未在预期时间内升级到 ${latest}`);
-          }
-          log(`节点 ${target} 已移交升级程序并重启成功（目标版本 ${latest}）`);
-          okCount++;
-          run.okCount = okCount;
-          persistSoon();
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          log(`节点 ${target} 更新失败：${msg}`);
-          run.failed = [...run.failed, { target, error: msg }];
-          persistSoon();
-        }
-      }
+      log(`分发 ${platform} 更新包`);
+      for (const n of list) jobs.push({ platform, node: n, target: `${n.ip}:${n.agentPort || 18630}`, bundle });
     }
+    let okCount = 0;
+    // 节点之间并发分发/重启验证；每个节点内部仍按分片顺序发送，日志只保留平台分发与节点结果
+    await Promise.all(jobs.map(async ({ node: n, target, bundle }) => {
+      try {
+        const agentId = pushId(bundle.agent.name, bundle.agent.sha256);
+        const updaterId = pushId(bundle.updater.name, bundle.updater.sha256);
+        await pushPackageChunks(target, n.ip, 'agent', agentId, bundle.agentChunks);
+        const stA = await api.updateStatus(target);
+        await pushPackageChunks(target, n.ip, 'updater', updaterId, bundle.updaterChunks);
+        const stU = await api.updateStatus(target);
+        let applyErr: unknown = null;
+        try {
+          await api.updateApply(stA.file, bundle.agent.sha256, latest, stU.file, bundle.updater.sha256, bundle.agent.signature || '', bundle.updater.signature || '', target);
+        } catch (e) {
+          // apply 会让被更新进程退出，RPC 连接重置属于预期，最终以重启后的版本为准
+          applyErr = e;
+        }
+        let reached = false;
+        for (let attempt = 0; attempt < 60; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1200 : 1000));
+          try {
+            const info = await api.infoAt(target, 3000);
+            if (String(info?.version || '') === latest) {
+              reached = true;
+              break;
+            }
+          } catch { /* agent 重启中，继续等待 */ }
+        }
+        if (!reached) {
+          throw new Error(applyErr ? (applyErr instanceof Error ? applyErr.message : String(applyErr)) : `节点未在预期时间内升级到 ${latest}`);
+        }
+        log(`节点 ${target} 已移交升级程序并重启成功（目标版本 ${latest}）`);
+        // 每个节点一完成就回填版本，下方 Agent 节点列表实时更新，无需等待其余节点
+        markNodeVersion(n.ip, n.agentPort || 18630, latest);
+        okCount++;
+        run.okCount = okCount;
+        persistSoon();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        log(`节点 ${target} 更新失败：${msg}`);
+        run.failed = [...run.failed, { target, error: msg }];
+        persistSoon();
+      }
+    }));
     if (prevTarget) {
       try { await api.setTarget(prevTarget); } catch { /* 选中节点重启中 */ }
     }

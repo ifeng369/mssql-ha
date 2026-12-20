@@ -163,8 +163,10 @@ export const api = {
     target
       ? callAt<{ received: number; total: number }>(target, 'app.update.push', { id, index, total, base64 }, 30000)
       : call<{ received: number; total: number }>('app.update.push', { id, index, total, base64 }, 30000),
-  updateApply: (file: string, sha256: string, version: string, updaterFile = '', updaterSha = '', signature = '', updaterSignature = '') =>
-    call<{ ok: boolean; log: string }>('app.update.apply', { file, sha256, version, updaterFile, updaterSha, signature, updaterSignature }, 60000),
+  updateApply: (file: string, sha256: string, version: string, updaterFile = '', updaterSha = '', signature = '', updaterSignature = '', target = '') =>
+    target
+      ? callAt<{ ok: boolean; log: string }>(target, 'app.update.apply', { file, sha256, version, updaterFile, updaterSha, signature, updaterSignature }, 60000)
+      : call<{ ok: boolean; log: string }>('app.update.apply', { file, sha256, version, updaterFile, updaterSha, signature, updaterSignature }, 60000),
   updateFetch: (url: string, name: string, sha256: string, proxy = '', proxyType = 'prefix', signature = '') => {
     if (!isNative) return Promise.resolve({ file: 'mock://update-cache/' + name, name, size: 0, sha256 });
     return invoke<{ file: string; name: string; size: number; sha256: string }>('update_fetch', { url, name, sha256, proxy, proxyType, signature });
