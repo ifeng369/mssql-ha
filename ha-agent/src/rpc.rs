@@ -236,6 +236,7 @@ impl AppState {
             }
             nodes = kept;
         }
+        cleanup_placeholder_nodes(&mut nodes);
         ensure_unique_node_ids(&mut nodes);
         let mut cluster = ClusterStatus {
             cluster_id,
@@ -1179,6 +1180,21 @@ fn node_port(n: &HaNode) -> u16 {
     (ok.or_else(|| n.mssql.first())).map(|c| c.port).unwrap_or(0)
 }
 
+/// 首次启动生成的空占位节点：无实例端口、无 instanceKey、无 MSSQL 验证记录
+fn is_placeholder_node(n: &HaNode) -> bool {
+    n.instance_key.trim().is_empty() && node_port(n) == 0 && n.mssql.is_empty()
+}
+
+/// 同一 IP 上已有真实实例节点时，清掉初始化阶段的空占位节点，避免加入集群后出现
+/// “端口 - / 未就绪”的重复从节点
+fn cleanup_placeholder_nodes(nodes: &mut Vec<HaNode>) {
+    let valid_ips: std::collections::HashSet<String> = nodes.iter()
+        .filter(|n| !is_placeholder_node(n))
+        .map(|n| n.ip.clone())
+        .collect();
+    nodes.retain(|n| !(is_placeholder_node(n) && valid_ips.contains(&n.ip)));
+}
+
 /// 数据库恢复在线时，若已有成功的 MSSQL 验证记录，恢复 mssql_deployed，避免一直停在“未就绪”。
 fn sync_mssql_alive(n: &mut HaNode, alive: bool) {
     n.db_running = alive;
@@ -1596,6 +1612,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 for nv in arr {
                     if let Ok(n) = serde_json::from_value::<HaNode>(nv) { merge_remote_node(&mut c, n); }
                 }
+                cleanup_placeholder_nodes(&mut c.nodes);
             }
             persist_nodes(st).await;
             let c = st.cluster.read().await.clone();
@@ -1809,6 +1826,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 let local_match = c.nodes.iter().position(|n| n.ip == local_ip()
                     && ((n.agent_port == 0 || n.agent_port == st.port) && (node_port(n) == p || (!n.instance_key.is_empty() && n.instance_key == ikey))));
                 let idx = local_match.or_else(|| {
+                    // 复用本机首次启动生成的空占位节点，避免加入后留下端口为 0 的重复节点
+                    c.nodes.iter().position(|n| n.ip == local_ip() && is_placeholder_node(n))
+                }).or_else(|| {
                     // 兼容旧节点（未填 instanceKey/agentPort 且端口匹配）
                     c.nodes.iter().position(|n| n.ip == local_ip() && (node_port(n) == p || n.agent_port == 0))
                 });
@@ -2083,7 +2103,8 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 // 本节点：按实例端口匹配（同机多实例追加），写入本次验证的实例信息
                 let me_ip = local_ip();
                 let ph = c.phase;
-                let matched = c.nodes.iter().position(|n| n.ip == me_ip && (n.instance_key == ikey || node_port(n) == port));
+                let matched = c.nodes.iter().position(|n| n.ip == me_ip
+                    && (n.instance_key == ikey || node_port(n) == port || is_placeholder_node(n)));
                 if let Some(i) = matched {
                     let n = &mut c.nodes[i];
                     n.mssql = vec![chk.clone()];
@@ -2135,6 +2156,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                     tmpl.sync_lag_sec = 0;
                     c.nodes.push(tmpl);
                 }
+                cleanup_placeholder_nodes(&mut c.nodes);
             }
             persist_nodes(st).await;
             let _ = st.push_log("info", "node", format!("节点已加入集群：{} 实例端口 {}（{}）", local_ip(), port, ikey)).await;

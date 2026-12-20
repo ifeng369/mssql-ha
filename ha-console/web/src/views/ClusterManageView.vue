@@ -39,6 +39,14 @@ const joinableItems = computed(() => {
   return out;
 });
 const hostOnly = (s: string) => (s || '').split(':')[0];
+/** 旧版 agent 首次启动残留的空占位节点：同 IP 已有真实实例时不应显示 */
+function isPlaceholderNodeRow(n: HaNode): boolean {
+  return !(n.instanceKey || '').trim() && !(nodePort(n) || 0) && !(n.mssql?.length);
+}
+function dropPlaceholderNodes(list: HaNode[]): HaNode[] {
+  const validIps = new Set(list.filter((n) => !isPlaceholderNodeRow(n)).map((n) => n.ip));
+  return list.filter((n) => !(isPlaceholderNodeRow(n) && validIps.has(n.ip)));
+}
 const selfRaw = computed(() => state.selectedIp || '');
 const selfHost = computed(() => hostOnly(selfRaw.value));
 function nodeTarget(n: HaNode): string {
@@ -63,7 +71,7 @@ const nodeCount = computed(() => state.cluster?.nodes.length ?? 0);
 const selectedKeys = ref<Array<string | number>>([]);
 const tableNodes = computed(() => {
   const seen = new Set();
-  const filtered = (state.cluster?.nodes ?? []).filter((n) => {
+  const filtered = dropPlaceholderNodes(state.cluster?.nodes ?? []).filter((n) => {
     const k = `${n.ip}:${nodePort(n) || 0}`;
     if (seen.has(k)) return false;
     seen.add(k);
@@ -503,6 +511,11 @@ async function refresh(showLoading = true) {
       if (nodes.some((x) => x.ip === n.ip && nodePort(x) === nodePort(n))) continue;
       const copy = { ...n };
       nodes.push(copy);
+    }
+    {
+      const cleaned = dropPlaceholderNodes(nodes);
+      nodes.length = 0;
+      nodes.push(...cleaned);
     }
     // 每个 IP 只探测一次 agent：同一台机器的所有端口共享同一份存活结论
     const agentState = new Map<string, ClusterStatus | null>();
