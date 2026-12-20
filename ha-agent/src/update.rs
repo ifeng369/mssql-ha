@@ -422,10 +422,58 @@ pub async fn apply_pkg(
         args.push("--service-name".into());
         args.push("MssqlHAAgent".into());
     }
+    #[cfg(target_os = "linux")]
+    let mut launched_in_systemd_unit = false;
+    #[cfg(target_os = "linux")]
+    if let Some(unit) = systemd_service_of_self() {
+        // Linux systemd 默认 KillMode=control-group：agent 退出时 cgroup 内子进程会被一并杀掉，
+        // 普通 spawn 的 ha-updater 来不及替换就会被杀。改用 systemd-run 在独立临时 unit 中拉起，
+        // 并把服务名交给 updater，由它先停服务、替换、再启动服务。
+        args.push("--service-name".into());
+        args.push(unit);
+        let transient = format!("mssqlha-updater-{}", std::process::id());
+        let status = std::process::Command::new("systemd-run")
+            .args(["--unit", &transient, "--collect", "--quiet", "--description", "MssqlHA Agent Updater"])
+            .arg(&updater)
+            .args(&args)
+            .status()
+            .map_err(|e| format!("systemd-run 拉起更新任务失败：{}", e))?;
+        if !status.success() {
+            return Err("systemd-run 拉起更新任务失败（systemd 返回非 0）".into());
+        }
+        launched_in_systemd_unit = true;
+    }
+    #[cfg(target_os = "linux")]
+    if !launched_in_systemd_unit {
+        crate::sys::spawn_detached(&updater, &args)?;
+    }
+    #[cfg(not(target_os = "linux"))]
     crate::sys::spawn_detached(&updater, &args)?;
     // 给 updater 一点时间完成 detached，再退出（避免父子进程树连带）
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     std::process::exit(0);
+}
+
+/// 若当前进程运行在 systemd 服务下，返回服务 unit 名称（去掉 .service 后缀）。
+#[cfg(target_os = "linux")]
+fn systemd_service_of_self() -> Option<String> {
+    // systemd 服务会注入 INVOCATION_ID；普通前台/SSH 启动没有
+    if std::env::var_os("INVOCATION_ID").is_none() {
+        return None;
+    }
+    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            let path = line.rsplit_once(':').map(|(_, p)| p).unwrap_or(line);
+            for part in path.split('/') {
+                if let Some(unit) = part.strip_suffix(".service") {
+                    if !unit.is_empty() {
+                        return Some(unit.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Some("mssqlha-agent".into())
 }
 
 #[cfg(test)]

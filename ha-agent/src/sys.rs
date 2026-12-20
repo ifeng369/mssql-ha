@@ -689,7 +689,7 @@ mod imp {
     pub fn service_install(name: &str, display: &str, exe: &str, port: u16, data_dir: &str) -> Result<(), String> {
         let unit_path = format!("/etc/systemd/system/{}.service", name);
         let unit = format!(
-            "[Unit]\nDescription={}\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --port {} --data-dir \"{}\"\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
+            "[Unit]\nDescription={}\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --port {} --data-dir \"{}\"\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
             display, exe, port, data_dir);
         std::fs::write(&unit_path, unit).map_err(|e| format!("写 systemd 单元失败（需 root 权限）：{}", e))?;
         let api_res = (|| -> Result<(), String> {

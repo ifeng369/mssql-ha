@@ -270,7 +270,16 @@ fn start_service(name: &str, exe: &std::path::Path, port: u16, data_dir: &str) -
 }
 
 #[cfg(not(windows))]
-fn start_service(_name: &str, _exe: &std::path::Path, _port: u16, _data_dir: &str) -> Result<(), String> { Err("service update is only supported on Windows".into()) }
+fn start_service(name: &str, _exe: &std::path::Path, _port: u16, _data_dir: &str) -> Result<(), String> {
+    if name.is_empty() { return Err("缺少 systemd 服务名".into()); }
+    let out = std::process::Command::new("systemctl")
+        .args(["start", name])
+        .output()
+        .map_err(|e| format!("systemctl start 失败：{}", e))?;
+    if out.status.success() { return Ok(()); }
+    Err(format!("systemctl start {} 失败：{} {}", name,
+        String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim()))
+}
 
 #[cfg(windows)]
 fn stop_service(name: &str) {
@@ -279,7 +288,20 @@ fn stop_service(name: &str) {
 }
 
 #[cfg(not(windows))]
-fn stop_service(_name: &str) {}
+fn stop_service(name: &str) {
+    if name.is_empty() { return; }
+    let _ = std::process::Command::new("systemctl").args(["stop", name]).status();
+}
+
+/// 已经停止 systemd 服务后，若替换中途失败，尽量重新拉起旧服务，避免节点掉线
+fn restart_service_if_stopped(stopped: bool, name: &str, exe: &str, port: u16, data_dir: &str) {
+    #[cfg(not(windows))]
+    if stopped {
+        let _ = start_service(name, std::path::Path::new(exe), port, data_dir);
+    }
+    #[cfg(windows)]
+    let _ = (stopped, name, exe, port, data_dir);
+}
 
 fn spawn_agent(exe: &std::path::Path, args: &Args) -> Result<std::process::Child, String> {
     let workdir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
@@ -346,6 +368,22 @@ fn main() {
         return;
     }
     ctx.step("旧进程已退出");
+    // Linux systemd：先停掉服务，取消 Restart=always 的自动拉起，避免与 updater 替换/启动竞争。
+    // updater 本身由 systemd-run 运行在独立 cgroup，不会被 stop/restart agent 服务时连带杀掉。
+    let service_name = if !ctx.args.service_name.is_empty() {
+        ctx.args.service_name.clone()
+    } else if cfg!(windows) {
+        "MssqlHAAgent".to_string()
+    } else {
+        String::new()
+    };
+    let service_mode = !service_name.is_empty();
+    let mut systemd_stopped = false;
+    if service_mode && !cfg!(windows) {
+        stop_service(&service_name);
+        systemd_stopped = true;
+        ctx.step(&format!("已停止 systemd 服务 {}", service_name));
+    }
     std::thread::sleep(Duration::from_millis(1500)); // 文件锁释放余量
 
     // 3. 自举：先换 updater 自己（rename 留 .old，下次再清）
@@ -363,6 +401,7 @@ fn main() {
                 let m = "updater 自替换失败且恢复失败，请人工检查".to_string();
                 ctx.step(&m);
                 ctx.finish(false, &m);
+                restart_service_if_stopped(systemd_stopped, &service_name, &ctx.args.exe, ctx.args.port, &ctx.args.data_dir);
                 return;
             }
         } else {
@@ -378,6 +417,7 @@ fn main() {
         let m = "备份旧版本失败，放弃升级".to_string();
         ctx.step(&m);
         ctx.finish(false, &m);
+        restart_service_if_stopped(systemd_stopped, &service_name, &ctx.args.exe, ctx.args.port, &ctx.args.data_dir);
         return;
     }
     ctx.step("旧版本已备份");
@@ -387,6 +427,7 @@ fn main() {
         let m = "rename 旧程序失败（可能仍被占用），放弃升级".to_string();
         ctx.step(&m);
         ctx.finish(false, &m);
+        restart_service_if_stopped(systemd_stopped, &service_name, &ctx.args.exe, ctx.args.port, &ctx.args.data_dir);
         return;
     }
     let copy_result = std::fs::copy(&ctx.args.new, &exe);
@@ -396,20 +437,13 @@ fn main() {
         let m = "写入新版本失败，已恢复旧版本".to_string();
         ctx.step(&m);
         ctx.finish(false, &m);
+        restart_service_if_stopped(systemd_stopped, &service_name, &ctx.args.exe, ctx.args.port, &ctx.args.data_dir);
         return;
     }
     ctx.step("新版本已就位");
 
     // 5. 拉起 + 健康检查
     // Windows 原生 Agent 统一以 MssqlHAAgent 服务运行；即使是旧版或前台进程触发的更新也要补装服务
-    let service_name = if !ctx.args.service_name.is_empty() {
-        ctx.args.service_name.clone()
-    } else if cfg!(windows) {
-        "MssqlHAAgent".to_string()
-    } else {
-        String::new()
-    };
-    let service_mode = !service_name.is_empty();
     let mut child: Option<std::process::Child> = None;
     if service_mode {
         if let Err(e) = start_service(&service_name, &exe, ctx.args.port, &ctx.args.data_dir) {
@@ -419,8 +453,10 @@ fn main() {
                 ctx.finish(false, &m);
                 return;
             }
-            let _ = spawn_agent(&exe, &ctx.args);
-            let m = format!("安装/启动系统服务失败，已恢复旧版本并前台拉起：{}", e);
+            if !start_service(&service_name, &exe, ctx.args.port, &ctx.args.data_dir).is_ok() {
+                let _ = spawn_agent(&exe, &ctx.args);
+            }
+            let m = format!("安装/启动系统服务失败，已恢复旧版本并拉起：{}", e);
             ctx.step(&m);
             ctx.finish(false, &m);
             return;
