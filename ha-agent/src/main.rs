@@ -214,6 +214,18 @@ pub(crate) async fn serve_inner(
     data_dir: std::path::PathBuf,
     stop: Option<std::sync::Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<()> {
+    // 等待本机局域网 IP 就绪后再初始化状态和绑定监听，避免缓存回退地址或只监听回环
+    let mut self_ip = rpc::local_ip();
+    for _ in 0..60 {
+        if !self_ip.is_empty() && self_ip != "127.0.0.1" && self_ip != "::1" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        self_ip = rpc::local_ip();
+    }
+    if self_ip.is_empty() || self_ip == "127.0.0.1" || self_ip == "::1" {
+        return Err(anyhow::anyhow!("本机局域网 IP 尚未就绪，推迟启动等待重试"));
+    }
     let st = rpc::AppState::new(data_dir.clone(), port);
     // 进程重启后恢复 VIP（仅运行态），避免 VIP 因重启丢失
     tokio::spawn(rpc::restore_vip_on_boot(st.clone()));

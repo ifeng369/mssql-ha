@@ -1131,23 +1131,27 @@ pub fn local_ip() -> String {
         let v = v.trim().to_string();
         if !v.is_empty() { return v; }
     }
-    CACHE.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        if let Some(ip) = crate::sys::primary_ipv4() {
-            return ip;
-        }
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect("8.8.8.8:80").is_ok() {
-                if let Ok(addr) = sock.local_addr() {
-                    let ip = addr.ip().to_string();
-                    if !ip.starts_with("127.") && ip != "::1" {
-                        return ip;
-                    }
+    if let Some(ip) = CACHE.get() {
+        return ip.clone();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ip) = crate::sys::primary_ipv4() {
+        let _ = CACHE.set(ip.clone());
+        return ip;
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip().to_string();
+                if !ip.starts_with("127.") && ip != "::1" {
+                    let _ = CACHE.set(ip.clone());
+                    return ip;
                 }
             }
         }
-        "192.168.1.11".into()
-    }).clone()
+    }
+    // 网络尚未就绪时不缓存回退值，也不使用伪造的固定 IP；调用方稍后重试
+    "127.0.0.1".into()
 }
 
 pub fn is_factory(meta: &ClusterMeta) -> bool {
