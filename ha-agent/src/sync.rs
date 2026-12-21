@@ -462,7 +462,7 @@ pub async fn start_port(st: &Arc<AppState>, dbs: Option<Vec<String>>, port: Opti
                 sql(st, port, &format!("BACKUP DATABASE {} TO DISK = N'{}' WITH INIT, CHECKSUM;", ident(db), q(&p.sql))).await?;
                 publish_to_host(port, &p).await?;
                 clean_old_files(st, port, db, Some(&full_name), 0);
-                remove_all_logs(st, port, db);
+                remove_all_logs(st, port, db).await;
                 mutate(st, port, |s| update_item(s, db, |it| {
                     it.last_backup_at = now();
                     it.seq = 0;
@@ -505,7 +505,7 @@ pub async fn rebaseline_db(st: &Arc<AppState>, port: u16, db: &str) -> Result<()
     sql(st, port, &format!("BACKUP DATABASE {} TO DISK = N'{}' WITH INIT, CHECKSUM;", ident(db), q(&p.sql))).await?;
     publish_to_host(port, &p).await?;
     clean_old_files(st, port, db, Some(&full_name), 0);
-    remove_all_logs(st, port, db);
+    remove_all_logs(st, port, db).await;
     mutate(st, port, |s| update_item(s, db, |it| {
         it.last_backup_at = now();
         it.seq = 0;
@@ -587,7 +587,7 @@ pub async fn promote(st: &Arc<AppState>, port: u16) {
             sql(st, port, &format!("BACKUP DATABASE {} TO DISK = N'{}' WITH INIT, CHECKSUM;", ident(db), q(&p.sql))).await?;
             publish_to_host(port, &p).await?;
             clean_old_files(st, port, db, Some(&full_name), 0);
-            remove_all_logs(st, port, db);
+            remove_all_logs(st, port, db).await;
             mutate(st, port, |s| update_item(s, db, |it| {
                 it.last_backup_at = now();
                 it.seq = 0;
@@ -697,13 +697,33 @@ fn file_epoch_sec(p: &Path) -> i64 {
 }
 
 /// 重新全量时清空旧日志链（旧序号与新链路不连续，保留会导致从节点还原失败）
-fn remove_all_logs(st: &AppState, port: u16, db: &str) {
+async fn remove_all_logs(st: &Arc<AppState>, port: u16, db: &str) {
     let dir = sync_dir(st, port, db);
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with("log_") && name.ends_with(".trn") {
                 let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    // 同时清理 SQL Server 可见目录中的旧日志文件：从 Windows 节点切主到 Linux 节点时，
+    // 旧 .trn 文件可能由扇区大小 4096 的设备生成，Linux 设备扇区 512 上以同名
+    // BACKUP LOG WITH INIT 复用会报 3268（sector size mismatch），导致主库日志备份失败。
+    if let Ok(p) = paths(st, port, db, "cleanup.trn").await {
+        if p.container {
+            if let Some((dir, _)) = p.sql.rsplit_once('/') {
+                let cmd = format!("rm -f '{}/log_*.trn'", dir.replace('\'', "'\\''"));
+                let _ = crate::mssql::container_shell(port, &cmd).await;
+            }
+        } else if let Some(parent) = std::path::Path::new(&p.sql).parent() {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("log_") && name.ends_with(".trn") {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
             }
         }
     }
@@ -843,6 +863,14 @@ async fn primary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
             let seq = it.seq + 1;
             let name = format!("log_{:010}.trn", seq);
             let p = paths(st, port, &db, &name).await?;
+            // 目标文件若残留旧备份媒体（尤其跨平台/跨扇区大小切换主节点），先删除再写，
+            // 避免 SQL Server 报 3268 sector size 不一致。
+            if p.container {
+                let cmd = format!("rm -f '{}'", p.sql.replace('\'', "'\\''"));
+                let _ = crate::mssql::container_shell(port, &cmd).await;
+            } else {
+                let _ = std::fs::remove_file(&p.sql);
+            }
             sql(st, port, &format!("BACKUP LOG {} TO DISK = N'{}' WITH INIT, CHECKSUM;", ident(&db), q(&p.sql))).await?;
             publish_to_host(port, &p).await?;
             let size = std::fs::metadata(&p.host).map(|m| m.len()).unwrap_or(0);
