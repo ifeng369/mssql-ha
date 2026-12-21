@@ -292,7 +292,7 @@ async function waitChunkAccepted(target: string, fileName: string, index: number
  */
 async function pushPackageChunks(
   target: string,
-  _ip: string,
+  ip: string,
   kind: 'agent' | 'updater',
   id: string,
   chunks: string[],
@@ -316,13 +316,17 @@ async function pushPackageChunks(
     let lastErr: unknown = null;
     for (let attempt = 1; attempt <= maxAttempts && !accepted; attempt++) {
       try {
+        log(`${kind} ${ip} 包分发 ${i + 1}/${total} 片${attempt > 1 ? `（第 ${attempt} 次尝试）` : ''}`);
         await api.updatePush(id, i, total, chunks[i], target);
         accepted = true;
       } catch (e) {
         lastErr = e;
         accepted = await waitChunkAccepted(target, fileName, i, total);
-        if (!accepted && attempt < maxAttempts) {
-          await new Promise((resolve) => setTimeout(resolve, attempt * 1200));
+        if (!accepted) {
+          log(`${kind} ${ip} 包第 ${i + 1}/${total} 片未确认落盘：${e instanceof Error ? e.message : String(e)}`);
+          if (attempt < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, attempt * 1200));
+          }
         }
       }
     }
@@ -438,6 +442,7 @@ export async function updateAgents(proxy = '', proxyType = 'prefix') {
       .map((n) => `${n.ip}:${n.agentPort || 18630}[${nodePlatform(n) || '未知'}]`)
       .join('、');
     const needFiles = [...byPlatform.keys()].map((p) => `${p}(agent/updater)`).join('、');
+    log(`开始更新 agent，目标版本 ${latest}，共 ${targetCount} 个节点，涉及 ${byPlatform.size} 个平台`);
     log(`更新前分析：目标版本 ${latest}，需更新 ${targetCount} 个节点：${needNodes}；需下载：${needFiles}`);
     persistNow();
     const prepared = new Map<string, PreparedPlatform>();
