@@ -123,6 +123,64 @@ fn chrono_now() -> String {
     }
 }
 
+/// 清理指定前缀的旧备份文件；keep_name 为需要保留的文件名（None 表示全部清理）。
+fn prune_backups(dir: &std::path::Path, prefix: &str, keep_name: Option<&str>) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0; };
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(prefix) || keep_name == Some(name.as_ref()) {
+            continue;
+        }
+        let p = e.path();
+        if p.is_file() && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn prune_sidecar_backups(exe: &std::path::Path, kind: &str, keep: Option<&std::path::Path>) -> usize {
+    let Some(dir) = exe.parent() else { return 0; };
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else { return 0; };
+    let keep_name = keep.and_then(|p| p.file_name()).and_then(|s| s.to_str());
+    prune_backups(dir, &format!("{}.{}-", stem, kind), keep_name)
+}
+
+#[cfg(test)]
+mod backup_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_only_latest_agent_backup_and_removes_updater_old_files() {
+        let dir = std::env::temp_dir().join(format!("mssqlha-updater-retention-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["ha-agent.bak-1", "ha-agent.bak-2", "ha-agent.bak-3", "ha-agent.exe"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let exe = dir.join("ha-agent.exe");
+        let latest = dir.join("ha-agent.bak-3");
+        assert_eq!(prune_sidecar_backups(&exe, "bak", Some(&latest)), 2);
+        assert!(latest.exists());
+        assert!(exe.exists());
+        assert!(!dir.join("ha-agent.bak-1").exists());
+        assert!(!dir.join("ha-agent.bak-2").exists());
+
+        for n in ["ha-updater.old-1", "ha-updater.old-2", "ha-updater.old-3", "ha-updater.exe", "ha-updater.bak-1"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let updater = dir.join("ha-updater.exe");
+        assert_eq!(prune_sidecar_backups(&updater, "old", None), 3);
+        assert!(!dir.join("ha-updater.old-1").exists());
+        assert!(!dir.join("ha-updater.old-3").exists());
+        assert!(dir.join("ha-updater.exe").exists());
+        assert!(dir.join("ha-updater.bak-1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// pid 是否还活着（Win32 OpenProcess / Linux kill -0）
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -388,6 +446,7 @@ fn main() {
 
     // 3. 自举：先换 updater 自己（rename 留 .old，下次再清）
     let self_exe = std::env::current_exe().unwrap_or_default();
+    prune_sidecar_backups(&self_exe, "old", None);
     if !ctx.args.updater_new.is_empty() && !self_exe.as_os_str().is_empty() {
         let stamp = chrono_now();
         let old = self_exe.with_extension(format!("old-{}", stamp));
@@ -421,6 +480,8 @@ fn main() {
         return;
     }
     ctx.step("旧版本已备份");
+    // 只保留本次最新的一份旧版本备份
+    prune_sidecar_backups(&exe, "bak", Some(&bak));
     let old = exe.with_extension("old");
     let _ = std::fs::remove_file(&old);
     if std::fs::rename(&exe, &old).is_err() {
@@ -481,17 +542,9 @@ fn main() {
     }
     if wait_healthy(ctx.args.port, &ctx.args.version, 60) {
         let _ = std::fs::remove_file(&old);
-        if let Some(dir) = exe.parent() {
-            let mut baks: Vec<_> = std::fs::read_dir(dir)
-                .map(|r| r.filter_map(|e| e.ok()).map(|e| e.path())
-                    .filter(|p| p.extension().and_then(|x| x.to_str()).map(|x| x.starts_with("bak-")).unwrap_or(false))
-                    .collect())
-                .unwrap_or_default();
-            baks.sort();
-            while baks.len() > 3 {
-                if let Some(p) = baks.first().cloned() { let _ = std::fs::remove_file(&p); baks.remove(0); } else { break; }
-            }
-        }
+        // 升级成功：仅保留最新一份 agent 备份，清掉 updater .old 临时备份
+        prune_sidecar_backups(&exe, "bak", Some(&bak));
+        prune_sidecar_backups(&self_exe, "old", None);
         let m = format!("升级成功：{} 已运行", ctx.args.version);
         ctx.step(&m);
         ctx.finish(true, &m);
