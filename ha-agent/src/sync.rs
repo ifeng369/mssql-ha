@@ -33,6 +33,8 @@ struct LogTrack {
     probe_val: Option<f64>,
     probe_at_ms: u128,
     lagged: bool,
+    /// 最近一次已写入运行日志的同步错误（与持久化 last_error 解耦）
+    logged_error: String,
 }
 
 static LOG_TRACK: std::sync::OnceLock<std::sync::Mutex<HashMap<(u16, String), LogTrack>>> = std::sync::OnceLock::new();
@@ -61,6 +63,21 @@ fn reset_track_port(port: u16) {
     if let Ok(mut m) = log_track().lock() {
         m.retain(|(p, _), _| *p != port);
     }
+}
+
+fn should_log_error(port: u16, db: &str, e: &str) -> bool {
+    let mut log = false;
+    log_track_update(port, db, |t| {
+        if t.logged_error != e {
+            t.logged_error = e.to_string();
+            log = true;
+        }
+    });
+    log
+}
+
+fn clear_logged_error(port: u16, db: &str) {
+    log_track_update(port, db, |t| t.logged_error.clear());
 }
 
 fn now() -> i64 {
@@ -606,10 +623,15 @@ pub async fn promote(st: &Arc<AppState>, port: u16) {
     }
     mutate(st, port, |s| {
         s.is_primary = true;
-        s.initialized = true;
+        s.initialized = s.items.iter().all(|it| it.initialized);
         s.lag_sec = 0;
-        s.last_error.clear();
-        for it in s.items.iter_mut() { it.lag_sec = 0; it.last_error.clear(); }
+        // 保留基线重建失败的错误，避免界面误显示为正常
+        if s.items.iter().all(|it| it.last_error.is_empty()) {
+            s.last_error.clear();
+        }
+        for it in s.items.iter_mut().filter(|it| it.last_error.is_empty()) {
+            it.lag_sec = 0;
+        }
     }).await;
     sync_into_cluster(st).await;
     persist(st).await;
@@ -880,6 +902,7 @@ async fn primary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
                 x.last_file = name.clone();
                 x.last_error.clear();
             })).await;
+            clear_logged_error(port, &db);
             clean_old_files(st, port, &db, Some(&it.full_file), 0);
             Ok((size,))
         }.await;
@@ -904,8 +927,7 @@ async fn primary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
             Err(e) => {
                 // 备份失败：保底按基础间隔重试，避免空闲态下长时间不再尝试
                 log_track_update(port, &db, |x| x.interval = base);
-                let old_err = { let s = state_for(st, port).await; item_of(&s, &db).last_error };
-                if old_err != e {
+                if should_log_error(port, &db, &e) {
                     let _ = st.push_log("error", "sync", format!("主库日志备份异常（实例端口 {} 数据库 {}）：{}", port, db, e)).await;
                 }
                 mutate(st, port, |s| update_item(s, &db, |x| x.last_error = e)).await;
@@ -1156,6 +1178,7 @@ async fn secondary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
         match r {
             Ok(()) => {
                 let old_err = { let s = state_for(st, port).await; item_of(&s, &db).last_error };
+                clear_logged_error(port, &db);
                 if !old_err.is_empty() {
                     mutate(st, port, |s| update_item(s, &db, |x| x.last_error.clear())).await;
                     let _ = st.push_log("info", "sync", format!("日志同步恢复正常：实例端口 {} 数据库 {}", port, db)).await;
@@ -1170,8 +1193,7 @@ async fn secondary_once(st: &Arc<AppState>, port: u16) -> Result<(), String> {
                 log_track_update(port, &db, |t| t.lagged = lagged);
             }
             Err(e) => {
-                let old_err = { let s = state_for(st, port).await; item_of(&s, &db).last_error };
-                if old_err != e {
+                if should_log_error(port, &db, &e) {
                     let _ = st.push_log("error", "sync", format!("日志同步异常（实例端口 {} 数据库 {}）：{}", port, db, e)).await;
                 }
                 mutate(st, port, |s| update_item(s, &db, |x| x.last_error = e)).await;
@@ -1207,6 +1229,7 @@ pub async fn spawn_sync(st: Arc<AppState>) {
                         s.is_primary = false;
                         for it in s.items.iter_mut() { it.initialized = false; it.full_file.clear(); it.seq = 0; it.last_error.clear(); }
                     }).await;
+                    for db in &running_dbs { clear_logged_error(port, db); }
                     persist(&st).await;
                 }
                 if !db_alive(port).await { return; }

@@ -2765,21 +2765,24 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                         && (q.is_empty() || l.message.to_lowercase().contains(&q) || l.category.to_lowercase().contains(&q))
                 }).cloned().collect()
             };
+            let mut lines = lines;
+            lines.reverse();
             let total = lines.len();
             if params.get("page").is_some() || params.get("pageSize").is_some() {
                 let page = params.get("page").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
                 let page_size = params.get("pageSize").or_else(|| params.get("tail")).and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
-                // 第 1 页是最近的一页（按页内时间正序）
-                let end = total.saturating_sub((page - 1) * page_size);
-                let start = end.saturating_sub(page_size);
+                // 时间倒序：第 1 页即最新的 page_size 条
+                let start = (page - 1).saturating_mul(page_size);
+                let end = start.saturating_add(page_size).min(total);
+                let page_lines = if start < total { lines[start..end].to_vec() } else { Vec::new() };
                 Ok(json!({
-                    "lines": lines[start..end].to_vec(), "total": total, "page": page, "pageSize": page_size,
+                    "lines": page_lines, "total": total, "page": page, "pageSize": page_size,
                     "totalPages": (total + page_size - 1) / page_size,
                 }))
             } else {
                 let n = params.get("tail").or_else(|| params.get("n")).and_then(|v| v.as_u64()).unwrap_or(300).clamp(1, 2000) as usize;
-                let start = total.saturating_sub(n);
-                Ok(json!({ "lines": lines[start..].to_vec(), "total": total, "page": 1, "pageSize": n, "totalPages": 1 }))
+                let end = n.min(total);
+                Ok(json!({ "lines": lines[..end].to_vec(), "total": total, "page": 1, "pageSize": n, "totalPages": 1 }))
             }
         }
         "app.update.check" => {
