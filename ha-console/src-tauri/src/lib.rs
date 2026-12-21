@@ -142,6 +142,13 @@ async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Optio
             }
         }
     }
+    // 已进入集群后刷新各节点 cluster.status 成功时，把该节点临时 TOFU pin 落盘；
+    // 这样后续 VIP 漂移到任意已加入节点时，证书指纹都能在信任表中匹配。
+    if method == "cluster.status" && !token.is_empty() {
+        if let Ok(mut s) = app.state::<ConsolePins>().0.lock() {
+            let _ = s.commit();
+        }
+    }
     Ok(v)
 }
 

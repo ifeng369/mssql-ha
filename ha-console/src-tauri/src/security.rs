@@ -94,11 +94,19 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
                 let _ = state.commit();
             }
             Some(_) => {
-                return Err(rustls::Error::General(format!(
-                    "节点公钥指纹变化，拒绝连接 {}（如已移除/重装节点，请更新成员信任后删除 {}）",
-                    key,
-                    state.path.display()
-                )));
+                // VIP 漂移：VIP 地址的证书会变成集群内另一台节点的证书。如果该证书指纹
+                // 已经作为某个已知节点被信任（例如节点 IP 的 pin），接受并把当前 VIP key
+                // 更新到新指纹，避免每次切换主节点都要求手工清 pin/重启控制台。
+                if state.pins.values().any(|p| p == &fp || p == &leaf_fp) {
+                    state.pins.insert(key.clone(), fp);
+                    let _ = state.commit();
+                } else {
+                    return Err(rustls::Error::General(format!(
+                        "节点公钥指纹变化，拒绝连接 {}（如已移除/重装节点，请更新成员信任后删除 {}）",
+                        key,
+                        state.path.display()
+                    )));
+                }
             }
             None if self.allow_pending => {
                 // 首次连接只临时记录，认证成功后由 quick_connect 提交
