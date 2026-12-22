@@ -51,6 +51,29 @@ impl ConsolePinState {
         Self { pins, pending: HashMap::new(), path }
     }
 
+    fn pin_remove_key(host: &str) -> Option<String> {
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() { return None; }
+        let sn = rustls::pki_types::ServerName::try_from(host.to_string()).ok()?;
+        Some(format!("{:?}", sn))
+    }
+
+    pub fn remove_host(&mut self, host: &str) -> Result<usize, String> {
+        let Some(key) = Self::pin_remove_key(host) else { return Ok(0); };
+        let before = self.pins.len();
+        self.pins.remove(&key);
+        self.pending.remove(&key);
+        if self.pins.len() != before {
+            let json = serde_json::to_string_pretty(&self.pins).map_err(|e| e.to_string())?;
+            let tmp = self.path.with_extension(format!("tmp-{}", std::process::id()));
+            std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+            Ok(before - self.pins.len())
+        } else {
+            Ok(0)
+        }
+    }
+
     pub fn commit(&mut self) -> Result<(), String> {
         if self.pending.is_empty() { return Ok(()); }
         for (k, v) in self.pending.drain() {
@@ -64,6 +87,32 @@ impl ConsolePinState {
 
     pub fn discard(&mut self) {
         self.pending.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_host_removes_saved_key_and_pending() {
+        let key = ConsolePinState::pin_remove_key("192.168.18.213").expect("pin key");
+        assert_eq!(key, "IpAddress(V4(Ipv4Addr([192, 168, 18, 213])))");
+        let dir = std::env::temp_dir().join(format!("mssqlha-console-pin-remove-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("console-tls-pins.json");
+        let mut state = ConsolePinState {
+            pins: HashMap::from([(key.clone(), "fp".into())]),
+            pending: HashMap::from([(key.clone(), "fp".into())]),
+            path: path.clone(),
+        };
+        assert_eq!(state.remove_host("192.168.18.213").unwrap(), 1);
+        assert!(!state.pins.contains_key(&key));
+        assert!(!state.pending.contains_key(&key));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("213"));
+        assert_eq!(state.remove_host("192.168.18.213").unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

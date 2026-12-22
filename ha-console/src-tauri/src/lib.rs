@@ -115,6 +115,11 @@ async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Optio
     let pin_state = app.state::<ConsolePins>().0.clone();
     // 普通 RPC 允许临时 pending（不落盘），避免已配置节点因 pin 键名/证书地址变化被全部判离线；
     // pending 只在 cluster.auth 成功后提交，失败或扫描不会污染信任表。
+    let remove_host = if method == "cluster.removeNode" {
+        params.get("ip").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let client = security::https_client_with_state(std::time::Duration::from_secs(30), pin_state, true)?;
     let mut req = client
         .post(url)
@@ -147,6 +152,20 @@ async fn rpc(app: tauri::AppHandle, method: String, params: Value, target: Optio
     if method == "cluster.status" && !token.is_empty() {
         if let Ok(mut s) = app.state::<ConsolePins>().0.lock() {
             let _ = s.commit();
+        }
+    }
+    if let Some(ip) = remove_host {
+        let still_used = v
+            .get("nodes")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().any(|n| n.get("ip").and_then(|s| s.as_str()) == Some(ip.as_str())))
+            .unwrap_or(false);
+        if !still_used {
+            if let Ok(mut s) = app.state::<ConsolePins>().0.lock() {
+                if let Err(e) = s.remove_host(&ip) {
+                    eprintln!("[console] 清理节点 {} 的 TLS pin 失败: {}", ip, e);
+                }
+            }
         }
     }
     Ok(v)

@@ -2611,6 +2611,7 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 return Err("不能移除本节点".into());
             }
             c.nodes.remove(i);
+            let ip_still_used = c.nodes.iter().any(|n| n.ip == removed.ip);
             let meta = load_meta(st);
             let still_used = !removed.instance_key.is_empty() && c.nodes.iter().any(|n| n.instance_key == removed.instance_key);
             if !meta.cluster_id.is_empty() && !still_used {
@@ -2620,6 +2621,13 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             }
             drop(c);
             persist_nodes(st).await;
+            if !ip_still_used {
+                match crate::security::remove_pins_for_host(&st.pin_state, &removed.ip) {
+                    Ok(n) if n > 0 => tracing::info!("已清理节点 {} 的 {} 条 TLS pin", removed.ip, n),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("清理节点 {} TLS pin 失败: {}", removed.ip, e),
+                }
+            }
             let _ = st.push_log("warn", "node", format!(
                 "移除节点 {}:{}（实例 {}）", removed.ip, node_port(&removed), removed.instance_key)).await;
             let c = st.cluster.read().await.clone();

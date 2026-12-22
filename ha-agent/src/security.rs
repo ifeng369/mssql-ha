@@ -443,6 +443,29 @@ impl PinState {
     }
 }
 
+fn pin_remove_key(host: &str) -> Option<String> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() { return None; }
+    let sn = rustls::pki_types::ServerName::try_from(host.to_string()).ok()?;
+    Some(format!("{:?}", sn))
+}
+
+/// 移除某个 IP/主机名对应的已保存 TLS pin，使移除后重装的节点可重新 TOFU。
+pub fn remove_pins_for_host(state: &Arc<Mutex<PinState>>, host: &str) -> Result<usize, String> {
+    let Some(key) = pin_remove_key(host) else { return Ok(0); };
+    let mut s = state.lock().map_err(|_| "pin state locked".to_string())?;
+    let before = s.pins.len();
+    s.pins.remove(&key);
+    s.pending.remove(&key);
+    if s.pins.len() != before {
+        let json = serde_json::to_string_pretty(&s.pins).map_err(|e| e.to_string())?;
+        crate::util::write_atomic(&s.path, json.as_bytes())?;
+        Ok(before - s.pins.len())
+    } else {
+        Ok(0)
+    }
+}
+
 /// 后台巡检不建立首次信任；用户认证流程先写入 pending。
 fn trust_pin_state(
     state: &mut PinState,
@@ -561,6 +584,27 @@ pub fn tls_client_config_with_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_pins_for_host_removes_saved_key_and_pending() {
+        let key = pin_remove_key("192.168.18.213").expect("pin key");
+        assert_eq!(key, "IpAddress(V4(Ipv4Addr([192, 168, 18, 213])))");
+        let dir = std::env::temp_dir().join(format!("mssqlha-pin-remove-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tls-pins.json");
+        let state = Arc::new(Mutex::new(PinState {
+            pins: HashMap::from([(key.clone(), "fp".into())]),
+            pending: HashMap::from([(key.clone(), "fp".into())]),
+            path: path.clone(),
+        }));
+        assert_eq!(remove_pins_for_host(&state, "192.168.18.213").unwrap(), 1);
+        assert!(!state.lock().unwrap().pins.contains_key(&key));
+        assert!(!state.lock().unwrap().pending.contains_key(&key));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("213"));
+        assert_eq!(remove_pins_for_host(&state, "192.168.18.213").unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn redact_multiple_secrets_without_panicking() {
