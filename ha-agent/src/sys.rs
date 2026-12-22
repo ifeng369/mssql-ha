@@ -17,7 +17,7 @@ mod imp {
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::NetworkManagement::WindowsFirewall::{
         INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NetFwRule, NET_FW_ACTION_ALLOW,
-        NET_FW_IP_PROTOCOL_TCP, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_IN,
+        NET_FW_IP_PROTOCOL_TCP, NET_FW_IP_PROTOCOL_UDP, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_IN,
     };
     use windows::Win32::Networking::WinSock::{
         IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IN_ADDR, IN_ADDR_0,
@@ -376,7 +376,7 @@ mod imp {
         }
     }
 
-    fn api_firewall_ensure(name: &str, port: u16) -> Result<(), String> {
+    fn api_firewall_ensure_proto(name: &str, port: u16, udp: bool) -> Result<(), String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
@@ -386,8 +386,8 @@ mod imp {
             let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_ALL)
                 .map_err(|e| format!("创建防火墙规则对象失败：{}", e))?;
             rule.SetName(&BSTR::from(name)).map_err(|e| e.to_string())?;
-            rule.SetDescription(&BSTR::from("MssqlHA allow TCP")).map_err(|e| e.to_string())?;
-            rule.SetProtocol(NET_FW_IP_PROTOCOL_TCP.0).map_err(|e| e.to_string())?;
+            rule.SetDescription(&BSTR::from(if udp { "MssqlHA allow UDP" } else { "MssqlHA allow TCP" })).map_err(|e| e.to_string())?;
+            rule.SetProtocol(if udp { NET_FW_IP_PROTOCOL_UDP.0 } else { NET_FW_IP_PROTOCOL_TCP.0 }).map_err(|e| e.to_string())?;
             rule.SetLocalPorts(&BSTR::from(port.to_string())).map_err(|e| e.to_string())?;
             rule.SetDirection(NET_FW_RULE_DIR_IN).map_err(|e| e.to_string())?;
             rule.SetProfiles(NET_FW_PROFILE2_ALL.0).map_err(|e| e.to_string())?;
@@ -549,15 +549,21 @@ mod imp {
         }
     }
 
-    fn legacy_firewall_ensure(name: &str, port: u16) -> Result<(), String> {
+    fn legacy_firewall_ensure_proto(name: &str, port: u16, udp: bool) -> Result<(), String> {
         let _ = run_cli("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={}", name)]);
-        run_cli("netsh", &["advfirewall", "firewall", "add", "rule", &format!("name={}", name), "dir=in", "action=allow", "protocol=TCP", &format!("localport={}", port)])
+        run_cli("netsh", &["advfirewall", "firewall", "add", "rule", &format!("name={}", name), "dir=in", "action=allow", if udp { "protocol=UDP" } else { "protocol=TCP" }, &format!("localport={}", port)])
             .map(|_| ())
     }
     pub fn firewall_ensure(name: &str, port: u16) -> Result<(), String> {
-        match api_firewall_ensure(name, port) {
+        match api_firewall_ensure_proto(name, port, false) {
             Ok(()) => Ok(()),
-            Err(e) => legacy_firewall_ensure(name, port).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+            Err(e) => legacy_firewall_ensure_proto(name, port, false).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
+        }
+    }
+    pub fn firewall_ensure_udp(name: &str, port: u16) -> Result<(), String> {
+        match api_firewall_ensure_proto(name, port, true) {
+            Ok(()) => Ok(()),
+            Err(e) => legacy_firewall_ensure_proto(name, port, true).map_err(|c| format!("接口失败：{}；CLI 兜底失败：{}", e, c)),
         }
     }
     pub fn firewall_delete(name: &str) -> Result<(), String> {
@@ -721,6 +727,7 @@ mod imp {
         Ok(())
     }
     pub fn firewall_ensure(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
+    pub fn firewall_ensure_udp(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
     pub fn firewall_delete(_name: &str) -> Result<(), String> { Ok(()) }
     pub fn reg_get_sz(_path: &str, _value: &str) -> Option<String> { None }
     pub fn reg_get_dword(_path: &str, _value: &str) -> Option<u32> { None }
@@ -1103,6 +1110,7 @@ mod imp {
     pub fn service_install(_name: &str, _display: &str, _exe: &str, _port: u16, _data_dir: &str) -> Result<(), String> { Err("当前平台不支持服务安装".into()) }
     pub fn service_uninstall(_name: &str) -> Result<(), String> { Err("当前平台不支持服务卸载".into()) }
     pub fn firewall_ensure(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
+    pub fn firewall_ensure_udp(_name: &str, _port: u16) -> Result<(), String> { Ok(()) }
     pub fn firewall_delete(_name: &str) -> Result<(), String> { Ok(()) }
     pub fn reg_get_sz(_path: &str, _value: &str) -> Option<String> { None }
     pub fn reg_get_dword(_path: &str, _value: &str) -> Option<u32> { None }
@@ -1129,6 +1137,8 @@ mod win_tests {
     #[ignore]
     fn firewall_roundtrip() {
         firewall_ensure("MSSQLHA-CODEX-TEST", 59999).expect("add firewall rule");
+        firewall_ensure_udp("MSSQLHA-CODEX-TEST-UDP", 59999).expect("add UDP firewall rule");
         firewall_delete("MSSQLHA-CODEX-TEST").expect("delete firewall rule");
+        firewall_delete("MSSQLHA-CODEX-TEST-UDP").expect("delete UDP firewall rule");
     }
 }

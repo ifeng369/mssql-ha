@@ -226,6 +226,19 @@ pub(crate) async fn serve_inner(
     if self_ip.is_empty() || self_ip == "127.0.0.1" || self_ip == "::1" {
         return Err(anyhow::anyhow!("本机局域网 IP 尚未就绪，推迟启动等待重试"));
     }
+    // 放行 Agent RPC 与 UDP 广播发现端口，避免重装系统后防火墙默认拦截导致无法发现
+    #[cfg(windows)]
+    {
+        if let Err(e) = crate::sys::firewall_ensure(&format!("MssqlHA-Agent-{}", port), port) {
+            tracing::warn!("放行 Agent TCP {} 防火墙规则失败: {}", port, e);
+        }
+        if let Err(e) = crate::sys::firewall_ensure_udp(
+            &format!("MssqlHA-Agent-{}", discover::DISCOVER_PORT),
+            discover::DISCOVER_PORT,
+        ) {
+            tracing::warn!("放行发现 UDP {} 防火墙规则失败: {}", discover::DISCOVER_PORT, e);
+        }
+    }
     let st = rpc::AppState::new(data_dir.clone(), port);
     // 进程重启后恢复 VIP（仅运行态），避免 VIP 因重启丢失
     tokio::spawn(rpc::restore_vip_on_boot(st.clone()));
