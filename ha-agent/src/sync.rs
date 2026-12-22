@@ -1057,17 +1057,34 @@ async fn restore_log(st: &Arc<AppState>, port: u16, db: &str, sql_path: &str) ->
         .unwrap_or_else(|| ".".into());
     let undo = format!("{}{}undo_{}.bak", undo_dir, if undo_dir.ends_with('/') || undo_dir.ends_with('\\') { "" } else { "/" }, safe_name(db));
     let stmt = format!("RESTORE LOG {} FROM DISK = N'{}' WITH STANDBY = N'{}';", ident(db), q(sql_path), q(&undo));
+    let is_upgrade = |e: &str| e.contains("3180") || e.contains("database upgrade") || e.contains("数据库升级");
+    let restore_norecovery = format!("RESTORE LOG {} FROM DISK = N'{}' WITH NORECOVERY;", ident(db), q(sql_path));
     match sql(st, port, &stmt).await {
-        Ok(_) => {}
+        Ok(_) => {
+            mutate(st, port, |s| update_item(s, db, |x| x.undo_file = undo.clone())).await;
+        }
+        Err(e) if is_upgrade(&e) => {
+            // 高版本 SQL Server 作为只读副本时，跨版本升级期间不能用 WITH STANDBY，改用 NORECOVERY 继续追日志
+            sql(st, port, &restore_norecovery).await?;
+            mutate(st, port, |s| update_item(s, db, |x| x.undo_file.clear())).await;
+        }
         Err(e) if e.contains("3101") || e.contains("in use") || e.contains("Exclusive access") => {
             // 只读副本有活跃连接时 RESTORE WITH STANDBY 拿不到独占访问，踢掉连接后重试
             sql(st, port, &format!("ALTER DATABASE {} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", ident(db))).await?;
-            sql(st, port, &stmt).await?;
+            match sql(st, port, &stmt).await {
+                Ok(_) => {
+                    mutate(st, port, |s| update_item(s, db, |x| x.undo_file = undo.clone())).await;
+                }
+                Err(e2) if is_upgrade(&e2) => {
+                    sql(st, port, &restore_norecovery).await?;
+                    mutate(st, port, |s| update_item(s, db, |x| x.undo_file.clear())).await;
+                }
+                Err(e2) => return Err(e2),
+            }
             let _ = sql(st, port, &format!("ALTER DATABASE {} SET MULTI_USER;", ident(db))).await;
         }
         Err(e) => return Err(e),
     }
-    mutate(st, port, |s| update_item(s, db, |x| x.undo_file = undo.clone())).await;
     Ok(())
 }
 

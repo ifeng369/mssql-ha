@@ -1331,6 +1331,9 @@ fn parse_host_port(s: &str) -> (String, u16) {
 /// 合并远端节点信息（按 ip+端口）：本机节点以本地为准，不被远端覆盖
 fn merge_remote_node(c: &mut ClusterStatus, n: HaNode) {
     if n.ip == local_ip() { return; }
+    if !n.device_id.is_empty() {
+        c.nodes.retain(|x| x.ip == n.ip || x.device_id != n.device_id);
+    }
     if let Some(ex) = c.nodes.iter_mut().find(|x| x.ip == n.ip && node_port(x) == node_port(&n)) {
         if !n.hostname.is_empty() { ex.hostname = n.hostname.clone(); }
         if !n.os.is_empty() { ex.os = n.os.clone(); }
@@ -2028,6 +2031,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                         "vipRo": self_c.vip_ro,
                         "vipMask": self_c.vip_mask,
                         "vipGateway": self_c.vip_gateway,
+                        "phase": self_c.phase,
+                        "term": self_c.term,
+                        "leaderId": self_c.leader_id,
                         "saUser": sa_user,
                         "saPassword": sa_pass,
                         "dbPort": db_port,
@@ -2105,6 +2111,14 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
             let sa_user = params.get("saUser").and_then(|v| v.as_str()).unwrap_or("sa").to_string();
             let sa_pass = params.get("saPassword").and_then(|v| v.as_str()).map(|s| s.to_string());
             let db_port = params.get("dbPort").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let incoming_phase = match params.get("phase").and_then(|x| x.as_str()) {
+                Some("operational") => Some(Phase::Operational),
+                Some("unpaired") => Some(Phase::Unpaired),
+                Some("paired") => Some(Phase::Paired),
+                _ => None,
+            };
+            let incoming_term = params.get("term").and_then(|x| x.as_u64()).unwrap_or(0);
+            let incoming_leader_id = params.get("leaderId").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let plan: Option<BackupPlan> = params.get("plan").and_then(|v| serde_json::from_value(v.clone()).ok());
             if cluster_id.is_empty() { return Err("缺少集群 ID".into()); }
             let meta0 = load_meta(st);
@@ -2147,6 +2161,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 c.cluster_id = cluster_id.clone();
                 c.cluster_name = cluster_name.clone();
                 c.has_password = !password_hash.is_empty();
+                if let Some(ph) = incoming_phase { c.phase = ph; }
+                if incoming_term > 0 { c.term = incoming_term; }
+                if !incoming_leader_id.is_empty() { c.leader_id = Some(incoming_leader_id.clone()); }
                 if let Some(v) = params.get("vipRw").and_then(|x| x.as_str()) { if !v.is_empty() { c.vip_rw = v.into(); } }
                 if let Some(v) = params.get("vipRo").and_then(|x| x.as_str()) { if !v.is_empty() { c.vip_ro = v.into(); } }
                 if let Some(v) = params.get("vipMask").and_then(|x| x.as_str()) { if !v.is_empty() { c.vip_mask = v.into(); } }
@@ -2201,6 +2218,9 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                 }
                 // 本节点：按实例端口匹配（同机多实例追加），写入本次验证的实例信息
                 let me_ip = local_ip();
+                // 同一 deviceId 的旧 IP 记录（例如 VM 从 NAT 切到桥接后重新加入）直接清理
+                let me_dev = st.device_id.clone();
+                c.nodes.retain(|n| n.ip == me_ip || n.device_id.is_empty() || n.device_id != me_dev);
                 let ph = c.phase;
                 let matched = c.nodes.iter().position(|n| n.ip == me_ip
                     && (n.instance_key == ikey || node_port(n) == port || is_placeholder_node(n)));
@@ -2256,6 +2276,25 @@ async fn dispatch(st: &Arc<AppState>, req: &Value, _loopback: bool, _peer_ip: &s
                     c.nodes.push(tmpl);
                 }
                 cleanup_placeholder_nodes(&mut c.nodes);
+                if c.leader_id.as_deref().map(|lid| !c.nodes.iter().any(|n| n.id == lid)).unwrap_or(true) {
+                    c.leader_id = c.nodes.iter().find(|n| n.is_leader).map(|n| n.id.clone());
+                }
+                let lid = c.leader_id.clone();
+                let phase_all = c.phase;
+                for n in c.nodes.iter_mut() {
+                    let is_leader = lid.as_deref() == Some(n.id.as_str());
+                    n.is_leader = is_leader;
+                    n.role = if is_leader { Role::Primary } else { Role::Secondary };
+                    n.phase = phase_all;
+                }
+            }
+            {
+                let c = st.cluster.read().await;
+                let mut m2 = load_meta(st);
+                m2.phase = c.phase;
+                m2.term = c.term;
+                m2.leader_id = c.leader_id.clone();
+                save_meta(st, &m2);
             }
             persist_nodes(st).await;
             let _ = st.push_log("info", "node", format!("节点已加入集群：{} 实例端口 {}（{}）", local_ip(), port, ikey)).await;
