@@ -208,6 +208,39 @@ async fn cleanup_vips(st: &std::sync::Arc<rpc::AppState>) {
     }
 }
 
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    cfg: axum_server::tls_rustls::RustlsConfig,
+) {
+    match listener.into_std() {
+        Ok(std_listener) => {
+            let _ = axum_server::from_tcp_rustls(std_listener, cfg)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await;
+        }
+        Err(e) => tracing::warn!("listener 转换失败：{}", e),
+    }
+}
+
+async fn bind_lan_listener(
+    ip: &str,
+    port: u16,
+    app: &axum::Router,
+    cfg: &axum_server::tls_rustls::RustlsConfig,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Ok(ip) = ip.parse::<std::net::IpAddr>() else { return None; };
+    if ip.is_loopback() { return None; }
+    let addr = SocketAddr::new(ip, port);
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => Some(tokio::spawn(serve_listener(listener, app.clone(), cfg.clone()))),
+        Err(e) => {
+            tracing::warn!("节点地址 {} 绑定失败：{}", addr, e);
+            None
+        }
+    }
+}
+
 /// 联合服务主体；stop 为 Windows 服务控制处理器用于请求退出的通知。
 pub(crate) async fn serve_inner(
     port: u16,
@@ -259,26 +292,8 @@ pub(crate) async fn serve_inner(
     // VIP 统一入口：VIP:1433 转发到本机 SQL 实例端口；VIP:18630 固定转发到本机 agent 实际端口
     tokio::spawn(proxy::spawn_vip_proxy(st.clone()));
     let app = rpc::router(st.clone());
-    let mut listeners = Vec::new();
-    let loopback = SocketAddr::from(([127, 0, 0, 1], port));
-    match tokio::net::TcpListener::bind(loopback).await {
-        Ok(l) => listeners.push(l),
-        Err(e) => tracing::warn!("loopback {} 监听失败: {}", loopback, e),
-    }
-    if let Ok(ip) = rpc::local_ip().parse::<std::net::IpAddr>() {
-        if !ip.is_loopback() {
-            let lan = SocketAddr::new(ip, port);
-            match tokio::net::TcpListener::bind(lan).await {
-                Ok(l) => listeners.push(l),
-                Err(e) => tracing::warn!("节点地址 {} 监听失败: {}", lan, e),
-            }
-        }
-    }
-    if listeners.is_empty() {
-        return Err(anyhow::anyhow!("无法监听任何 agent 地址 :{}", port));
-    }
     // TLS 自签证书 + 客户端 pin：所有 RPC 走 HTTPS，杜绝局域网明文调用/嗅探
-    let mut sans = vec![rpc::local_ip()];
+    let mut sans = vec![self_ip.clone()];
     {
         let c = st.cluster.read().await;
         if !c.vip_rw.is_empty() { sans.push(c.vip_rw.clone()); }
@@ -293,30 +308,52 @@ pub(crate) async fn serve_inner(
         Err(e) => return Err(anyhow::anyhow!("TLS 服务端配置失败：{}", e)),
     };
     let rustls_cfg = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(tls_cfg));
-    let mut join_handles = Vec::new();
-    for listener in listeners {
-        let app_c = app.clone();
-        let cfg = rustls_cfg.clone();
-        join_handles.push(tokio::spawn(async move {
-            match listener.into_std() {
-                Ok(std_listener) => {
-                    let _ = axum_server::from_tcp_rustls(std_listener, cfg)
-                        .serve(app_c.into_make_service_with_connect_info::<SocketAddr>())
-                        .await;
-                }
-                Err(e) => tracing::warn!("listener 转换失败：{}", e),
-            }
-        }));
+    let loopback = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut loopback_handle = match tokio::net::TcpListener::bind(loopback).await {
+        Ok(listener) => Some(tokio::spawn(serve_listener(listener, app.clone(), rustls_cfg.clone()))),
+        Err(e) => { tracing::warn!("loopback {} 监听失败: {}", loopback, e); None }
+    };
+    let mut active_ip = String::new();
+    let mut lan_handle = match bind_lan_listener(&self_ip, port, &app, &rustls_cfg).await {
+        Some(h) => { active_ip = self_ip.clone(); Some(h) }
+        None => None,
+    };
+    if loopback_handle.is_none() && lan_handle.is_none() {
+        return Err(anyhow::anyhow!("无法监听任何 agent 地址 :{}", port));
     }
     tracing::info!("ha-agent listening (HTTPS) on loopback/node ip port {}", port);
-    if let Some(stop) = stop {
-        tokio::select! {
-            _ = async { for h in join_handles { let _ = h.await; } } => {}
-            _ = stop.notified() => { tracing::info!("收到服务停止请求，准备退出"); }
+    // 定时检测主 IP 变化，网络切换后自动在新地址重绑监听，避免旧 IP 缓存导致失联
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stop_wait = async move {
+        match stop {
+            Some(s) => s.notified().await,
+            None => std::future::pending::<()>().await,
         }
-    } else {
-        for h in join_handles { let _ = h.await; }
+    };
+    tokio::pin!(stop_wait);
+    loop {
+        tokio::select! {
+            _ = &mut stop_wait => {
+                tracing::info!("收到服务停止请求，准备退出");
+                break;
+            }
+            _ = tick.tick() => {
+                let _ = rpc::refresh_local_ip();
+                let want = rpc::local_ip();
+                if !want.is_empty() && want != active_ip && want != "127.0.0.1" && want != "::1" {
+                    if let Some(h) = bind_lan_listener(&want, port, &app, &rustls_cfg).await {
+                        let old = lan_handle.replace(h);
+                        if let Some(old) = old { old.abort(); }
+                        tracing::info!("本机 IP 变化 {} -> {}，已重绑监听", if active_ip.is_empty() { "-" } else { active_ip.as_str() }, want);
+                        active_ip = want;
+                    }
+                }
+            }
+        }
     }
+    if let Some(h) = loopback_handle.take() { h.abort(); }
+    if let Some(h) = lan_handle.take() { h.abort(); }
     cleanup_vips(&st).await;
     Ok(())
 }

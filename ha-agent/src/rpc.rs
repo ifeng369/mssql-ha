@@ -1124,34 +1124,59 @@ pub(crate) fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-pub fn local_ip() -> String {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<String> = OnceLock::new();
-    if let Ok(v) = std::env::var("HA_SELF_IP") {
-        let v = v.trim().to_string();
-        if !v.is_empty() { return v; }
-    }
-    if let Some(ip) = CACHE.get() {
-        return ip.clone();
-    }
+fn usable_local_ip(ip: &str) -> bool {
+    !ip.is_empty() && ip != "::1" && !ip.starts_with("127.")
+}
+
+fn detect_local_ip() -> String {
     #[cfg(target_os = "linux")]
     if let Some(ip) = crate::sys::primary_ipv4() {
-        let _ = CACHE.set(ip.clone());
-        return ip;
+        if usable_local_ip(&ip) { return ip; }
     }
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 let ip = addr.ip().to_string();
-                if !ip.starts_with("127.") && ip != "::1" {
-                    let _ = CACHE.set(ip.clone());
-                    return ip;
-                }
+                if usable_local_ip(&ip) { return ip; }
             }
         }
     }
-    // 网络尚未就绪时不缓存回退值，也不使用伪造的固定 IP；调用方稍后重试
     "127.0.0.1".into()
+}
+
+static LOCAL_IP_CACHE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn local_ip() -> String {
+    if let Ok(v) = std::env::var("HA_SELF_IP") {
+        let v = v.trim().to_string();
+        if !v.is_empty() { return v; }
+    }
+    if let Ok(g) = LOCAL_IP_CACHE.read() {
+        if let Some(ip) = g.as_ref() { return ip.clone(); }
+    }
+    let ip = detect_local_ip();
+    if usable_local_ip(&ip) {
+        if let Ok(mut g) = LOCAL_IP_CACHE.write() { *g = Some(ip.clone()); }
+    }
+    ip
+}
+
+fn refresh_cache(cache: &mut Option<String>, detected: &str) -> Option<String> {
+    if !usable_local_ip(detected) { return None; }
+    if cache.as_deref() == Some(detected) { return None; }
+    *cache = Some(detected.to_string());
+    Some(detected.to_string())
+}
+
+/// 检测本机主 IP 变化并刷新缓存；未变化或当前不可用时返回 None。
+pub fn refresh_local_ip() -> Option<String> {
+    if let Ok(v) = std::env::var("HA_SELF_IP") {
+        if !v.trim().is_empty() { return None; }
+    }
+    match LOCAL_IP_CACHE.write() {
+        Ok(mut g) => refresh_cache(&mut g, &detect_local_ip()),
+        Err(_) => None,
+    }
 }
 
 pub fn is_factory(meta: &ClusterMeta) -> bool {
@@ -3248,6 +3273,16 @@ mod quorum_tests {
 
     fn node(ip: &str, online: bool) -> HaNode {
         HaNode { ip: ip.into(), online, ..Default::default() }
+    }
+
+    #[test]
+    fn local_ip_cache_refresh_only_changes_on_new_usable_ip() {
+        let mut cache = Some("192.168.23.128".to_string());
+        assert_eq!(refresh_cache(&mut cache, "127.0.0.1"), None);
+        assert_eq!(cache.as_deref(), Some("192.168.23.128"));
+        assert_eq!(refresh_cache(&mut cache, "192.168.23.128"), None);
+        assert_eq!(refresh_cache(&mut cache, "192.168.18.213").as_deref(), Some("192.168.18.213"));
+        assert_eq!(cache.as_deref(), Some("192.168.18.213"));
     }
 
     #[test]

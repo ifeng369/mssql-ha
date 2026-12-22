@@ -57,7 +57,8 @@ pub async fn spawn_mdns(st: Arc<AppState>) {
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "paired".into());
         let txt = format!(
-            "cn={}\ncid={}\npw={}\nph={}\nnn={}\nfac={}\nver={}\nfp={}",
+            "ip={}\ncn={}\ncid={}\npw={}\nph={}\nnn={}\nfac={}\nver={}\nfp={}",
+            ip,
             c.cluster_name,
             c.cluster_id,
             if meta.password_hash.is_empty() { 0 } else { 1 },
