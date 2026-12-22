@@ -245,8 +245,70 @@ pub async fn sql_exec(port: u16, login: &str, pw: &str, sql: &str) -> Result<Str
 
 /// Windows 本机身份执行 SQL（Integrated）
 pub async fn sql_exec_windows_auth(port: u16, sql: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let rows = match query_rows_integrated(port, sql).await {
+        Ok(rows) => rows,
+        Err(e) => match query_rows_integrated_console_user(port, sql).await {
+            Ok(rows) => rows,
+            Err(e2) => return Err(format!("{}；当前登录用户执行失败：{}", e, e2)),
+        },
+    };
+    #[cfg(not(windows))]
     let rows = query_rows_integrated(port, sql).await?;
     Ok(format_rows(&rows, ""))
+}
+
+#[cfg(windows)]
+async fn query_rows_integrated_console_user(port: u16, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+
+    struct Guard(HANDLE);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RevertToSelf();
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let sql = sql.to_string();
+    tokio::task::spawn_blocking(move || unsafe {
+        let active = WTSGetActiveConsoleSessionId();
+        let mut ids = vec![active];
+        ids.extend((0..=10u32).filter(|sid| *sid != active));
+        let mut token = HANDLE::default();
+        let mut last_err = String::new();
+        for sid in ids {
+            let mut t = HANDLE::default();
+            match WTSQueryUserToken(sid, &mut t) {
+                Ok(()) => { token = t; break; }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        if token.0.is_null() {
+            return Err(format!("没有可用的交互登录会话令牌：{}", last_err));
+        }
+        ImpersonateLoggedOnUser(token).map_err(|e| {
+            let _ = CloseHandle(token);
+            format!("模拟当前登录 Windows 用户失败：{}", e)
+        })?;
+        let _guard = Guard(token);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("创建 SQL 执行运行时失败：{}", e))?;
+        rt.block_on(query_rows_integrated(port, &sql))
+    })
+    .await
+    .map_err(|e| format!("模拟登录用户执行 SQL 任务失败：{}", e))?
+}
+
+#[cfg(windows)]
+async fn exec_sql_integrated_console_user(port: u16, sql: &str) -> Result<(), String> {
+    query_rows_integrated_console_user(port, sql).await.map(|_| ())
 }
 
 async fn tiberius_login(port: u16, user: &str, pass: &str) -> Result<String, String> {
@@ -312,6 +374,13 @@ pub async fn ensure_login(
         match exec_sql_integrated(port, &sql).await {
             Ok(_) => privileged_ok = true,
             Err(e) => { if last_err.is_empty() { last_err = e; } }
+        }
+    }
+    #[cfg(windows)]
+    if !privileged_ok {
+        match exec_sql_integrated_console_user(port, &sql).await {
+            Ok(_) => privileged_ok = true,
+            Err(e) => tracing::warn!("以当前登录 Windows 用户身份初始化 SQL 账号失败: {}", e),
         }
     }
 
