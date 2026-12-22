@@ -53,6 +53,9 @@ export const api = {
   /** 直接询问指定节点 agent 自身版本，不依赖集群成员表跨节点同步 */
   infoAt: (target: string, timeoutMs = 3000) => callAt(target, 'app.info', {}, timeoutMs),
   status: (timeoutMs?: number) => call<ClusterStatus>('cluster.status', {}, timeoutMs ?? 30000),
+  statusAt: (target: string, timeoutMs = 30000) => callAt<ClusterStatus>(target, 'cluster.status', {}, timeoutMs),
+  /** 直接查询指定节点 agent 的数据库实例列表，避免并发刷新切换当前目标导致串台 */
+  dbInstancesAt: (target: string) => callAt<{ instances: DbInstance[] }>(target, 'cluster.dbInstances', {}, 30000),
   discover: () => call<HaNode[]>('cluster.discover'),
   /** 把控制台合并后的全量成员表推给 agent，保证各节点成员表互通（自动选主依赖它） */
   syncNodes: (nodes: HaNode[]) => call<ClusterStatus>('cluster.syncNodes', { nodes }, 15000),

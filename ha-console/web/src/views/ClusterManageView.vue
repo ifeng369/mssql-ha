@@ -769,10 +769,9 @@ async function loadDbInstances() {
   dbLoading.value = true;
   targetOs.value = '';
   try {
-    await api.setTarget(ip);
-    const st = await api.status().catch(() => null);
+    const st = await api.statusAt(ip).catch(() => null);
     targetOs.value = st?.nodes?.[0]?.os || '';
-    const r = await api.dbInstances();
+    const r = await api.dbInstancesAt(ip);
     dbInstances.value = r.instances ?? [];
     // 默认选中第一个可选实例
     const first = dbInstances.value.find((x) => x.selectable) ?? dbInstances.value[0];
@@ -821,8 +820,17 @@ async function doJoin() {
         needSa.value ? saPass.value : '',
         selectedDbPort.value,
       );
+    } else if (state.selectedIp) {
+      joinedCluster = await api.joinAt(
+        state.selectedIp,
+        ip,
+        state.clusterPass,
+        needSa.value ? saUser.value.trim() : '',
+        needSa.value ? saPass.value : '',
+        selectedDbPort.value,
+      );
     } else {
-      await api.setTarget(state.selectedIp || '');
+      await api.setTarget(ip);
       joinedCluster = await api.join(
         ip,
         state.clusterPass,
